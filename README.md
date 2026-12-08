@@ -4,8 +4,9 @@ ccdrive starts Claude Code sessions in tmux, reads their screens, and types into
 
 ## Why
 
-<!-- DRAFT: owner to rewrite in their own words -->
 Claude Code's terminal UI has no API for a program running beside it. I wanted sessions that run unattended and still get their questions answered, so something had to read the screen, decide what state each session was in, and type into it without garbling the message or answering the wrong dialog. Doing that was half the work. The other half, proving it was done right, is most of this repository: a stand-in Claude that records every byte it receives, and dialog screens recorded from real sessions.
+
+Cut down from a larger private tool I use daily; this is a snapshot of its driving core.
 
 ## Requirements and install
 
@@ -96,10 +97,6 @@ The private socket rule. On 2026-08-28 a test harness pointed at a private tmux 
 - It types into live sessions. `send`, `answer`, `interrupt` and `stop` put keys into a real Claude Code session. Refusals come before anything is typed wherever they can; exit 7 is the one that comes after.
 - `--bypass` starts Claude with `--permission-mode bypassPermissions`, so tools run without asking. In such a session a message that starts with `!` runs as a shell command. Use it only where that is acceptable.
 - When no tmux server is running, `start` starts one as a child of its caller. If the caller is a systemd service, the server and every session in it die with that service.
-
-## Provenance
-
-Cut down from a larger private tool I use daily; this is a snapshot of its driving core. Built through coding agents, with me designing, directing and reviewing.
 
 ## Command reference
 
