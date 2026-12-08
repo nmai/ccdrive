@@ -1,0 +1,2535 @@
+#!/usr/bin/env bash
+# ccdrive — drive Claude Code sessions in tmux
+#
+# Launch, inspect, drive and stop tmux-hosted Claude Code sessions.
+# tmux is the source of truth; per-session metadata lives in tmux user options
+# (@cc_*) so it is garbage-collected with the session and can never go stale.
+#
+# Session names are <project>-<family>-<id4>.
+#
+# TARGETING RULE — do not "simplify" this away:
+# every tmux command here targets a session id ($N) or a pane id (%N), never a
+# session name. Name targets are unreliable: on tmux 3.4, `list-panes -s -t 0`
+# resolves to a completely different session and still exits 0, which would send
+# /exit to the wrong Claude. Ids never fall back.
+
+set -uo pipefail
+
+CLAUDE_BIN="${CCDRIVE_CLAUDE_BIN:-claude}"
+DEFAULT_MODEL="${CCDRIVE_DEFAULT_MODEL:-opus}"
+
+# Claude's own session registry, not tmux's. See load_session_registry.
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+SESSION_REG="$CLAUDE_HOME/sessions"
+
+SHELL_RE='^-?(bash|zsh|sh|fish|dash|ksh|tcsh|csh)$'
+# Claude's working spinner is "<glyph> <Gerund>… (18s · ↓ 1.3k tokens · …)".
+# The gerund is randomised, so match the stable part: an ellipsis followed by a
+# parenthesised elapsed timer. The finished form ("✻ Baked for 2m 46s") has
+# neither, which is what keeps done from reading as busy.
+BUSY_RE='esc to interrupt|ctrl\+b to run in background|…[[:space:]]*\([0-9]+[smh]'
+# PERM_RE is gone. It listed the phrases a dialog was thought to contain — "Do
+# you want to", "Allow this tool" — and it was wrong in both directions against
+# real dialogs: it missed an AskUserQuestion entirely ("Which colour do you
+# prefer?") and it matched a model's own answer that ended "Do you want to
+# proceed?" above a numbered list. The `permission` state is now whatever
+# parse_dialog finds, which needs the dialog's chrome and a consecutive run of
+# numbered options, not a turn of phrase.
+# Only the last N lines are scanned, so conversation text cannot false-positive.
+SCAN_LINES=30
+
+# The last SCAN_LINES rows of a capture, counted up from the last row that has
+# anything on it — never from the bottom of the pane. `capture-pane -p` emits
+# every row, and a screen drawn from the top leaves the rest of the pane blank.
+# The folder-trust screen is exactly that: it is the first thing a new session
+# draws, it fills rows 1–18 of a 24-row pane, and in a pane any taller than ~40
+# rows (anything a human has attached to from a normal terminal) the last 30
+# rows were all blank, so the state read and the parser both saw an empty
+# screen. Stripping the trailing blanks changes nothing for a full screen,
+# which has none.
+screen_tail() {
+  awk -v n="$SCAN_LINES" '
+    { l[NR] = $0 }
+    END {
+      e = NR
+      while (e > 0 && l[e] ~ /^[[:space:]]*$/) e--
+      s = e - n + 1; if (s < 1) s = 1
+      for (i = s; i <= e; i++) print l[i]
+    }'
+}
+
+# THE SPINNER IS NOT ON SCREEN FOR MOST OF A TURN, so the screen alone cannot
+# answer "is it working". Measured against Claude Code 2.1.247 on 2026-08-28:
+# the "<glyph> <Gerund>… (2s · ↓ 113 tokens · thinking)" line is drawn only
+# while the model is THINKING, and is removed the moment it starts streaming
+# text. For the rest of the turn the pane shows the answer growing above an
+# ordinary composer prompt and an ordinary footer — there is no marker at all.
+# A 60 s turn therefore reads busy for about two seconds and idle for the
+# other fifty-eight.
+#
+# tmux already knows. `#{window_activity}` is the timestamp of the window's last
+# output: 0–1 s ago continuously while an answer streams, and ageing without
+# bound on an idle Claude (26 s and growing when measured; genuinely idle
+# sessions sat at days). It is a format string, not a capture, so asking
+# costs nothing worth naming.
+#
+# 3 s rather than 1: a stream pauses between chunks, and a busy indicator that
+# flickers is worse than one that lags. The cost is that a session reads busy
+# for up to 3 s after its turn ends, which is the harmless direction.
+#
+# This is deliberately the LAST check. A permission dialog and a spinner are
+# positive evidence of a specific state; recent output is an inference, and it
+# must never be able to overrule the dialog the `permission` state reports.
+BUSY_ACTIVITY_S="${CCDRIVE_BUSY_ACTIVITY_S:-3}"
+
+# EXIT CODES — a contract, not an accident.
+#
+# --json owns stdout entirely and carries no structured error shape; a caller
+# checks the exit code, which is fine for a human and not enough for a program.
+# A program driving this through --json has to tell five outcomes apart: the box
+# is broken, the input was rejected, the typed confirmation did not match, there
+# is no such session, and there is a session but nothing to type into. Reporting
+# an operator's typo as a broken box is the failure this table exists to prevent.
+# The message is always on stderr, always ccdrive's own words, and the caller relays
+# it verbatim.
+#
+#   0  success; with --json, stdout is the JSON and nothing else
+#   1  operational failure — no tmux, no python3, a tmux command failed
+#   2  refusal — input validated and rejected (unknown or ambiguous session, a
+#      start directory that does not exist or is not a directory)
+#   3  confirm-name mismatch (stop --confirm-name)
+#   4  no live session carries the given --session-id
+#   5  the session is live but has no drivable pane (send, interrupt)
+#   6  the dialog being answered is not on screen any more (answer)
+#   7  the message did not arrive intact in the composer and was NOT submitted
+#      (send). The one code with a JSON body: under --json, stdout carries
+#      {"error": "send_garbled", "kind": ...} — see pane_paste_submit.
+#
+# 5 is a separate code from 4 because they are different facts about the box and
+# a caller renders them differently. A ghost — a session under `claude daemon`
+# with no tmux pane at all — is running, is in Claude's own session registry,
+# and has a transcript being appended to right now; answering "no such session"
+# for one would tell an operator watching it live that it does not exist. What
+# is true is narrower and more useful: it exists, and there is nowhere to type.
+#
+# 7 is a separate code because its caller's next move is unlike any other's: the
+# session is fine, the input was fine, and the same message sent again will
+# almost certainly go through. It is also the only refusal that happens AFTER
+# typing, so it says whether the composer was left empty (`cleared`), and that is
+# why it alone carries a body — a caller cannot read that out of a sentence.
+die()      { printf 'ccdrive: %s\n' "$*" >&2; exit 1; }
+refuse()   { printf 'ccdrive: %s\n' "$*" >&2; exit 2; }
+mismatch() { printf 'ccdrive: %s\n' "$*" >&2; exit 3; }
+no_session() { printf 'ccdrive: %s\n' "$*" >&2; exit 4; }
+no_pane()  { printf 'ccdrive: %s\n' "$*" >&2; exit 5; }
+dialog_gone() { printf 'ccdrive: %s\n' "$*" >&2; exit 6; }
+garbled()  { printf 'ccdrive: %s\n' "$*" >&2; exit 7; }
+
+# ---------------------------------------------------------------- name pieces
+
+# The full lowercased basename, keeping only [a-z0-9-].
+# tmux silently rewrites "." and ":" in a session name (new-session -s
+# "api.example.org-opus-1234" yields "api_example_org-opus-1234" and still exits
+# 0), which would leave the name ccdrive prints and the name tmux holds
+# disagreeing. Fold every other run to a single "-" so they cannot drift.
+slugify() {
+  local name="${1,,}"
+  name="${name//[^a-z0-9-]/-}"
+  while [[ "$name" == *--* ]]; do name="${name//--/-}"; done
+  name="${name#-}"; name="${name%-}"
+  printf '%s' "${name:-project}"
+}
+
+# Reduce any model id to a bare family word, no hardcoded list.
+family() {
+  local tok
+  for tok in $(printf '%s' "${1,,}" | tr -c 'a-z0-9' ' '); do
+    case "$tok" in
+      claude|anthropic|us|eu|apac|global|latest|preview) continue ;;
+      v[0-9]*|[0-9]*)                                    continue ;;
+    esac
+    printf '%s' "$tok"; return
+  done
+  printf 'unknown'
+}
+
+new_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
+  else cat /proc/sys/kernel/random/uuid
+  fi
+}
+
+# --------------------------------------------------------------- resolution
+
+# Session name -> stable session id ($N). Exact match only.
+sid_of() {
+  local want="$1" name id
+  while IFS='|' read -r name id; do
+    [[ "$name" == "$want" ]] && { printf '%s' "$id"; return 0; }
+  done < <(tmux list-sessions -F '#{session_name}|#{session_id}' 2>/dev/null)
+  return 1
+}
+
+sid_alive() { [[ -n "$(sid_of "$1" 2>/dev/null)" ]]; }
+
+# A start directory -> its canonical absolute PATH. The project name is that
+# path's basename; there is no name lookup. Canonicalised (pwd -P), so a symlink
+# resolves to its target and the session is named for where it really runs.
+# Refusals, not failures: the box is fine and the input is not (exit 2).
+resolve_dir() {
+  local q="$1" canon
+  [[ "$q" == "~" ]] && q="$HOME"
+  [[ "$q" == "~/"* ]] && q="$HOME/${q#\~/}"
+  [[ -e "$q" ]] || refuse "'$1' does not exist"
+  [[ -d "$q" ]] || refuse "'$1' is not a directory"
+  canon="$(cd "$q" 2>/dev/null && pwd -P)" || refuse "'$1' cannot be resolved"
+  printf '%s' "$canon"
+}
+
+# Session name (or unique prefix) -> "name|sid"
+resolve_session() {
+  local q="$1" name id
+  local -a pre=()
+  while IFS='|' read -r name id; do
+    [[ "$name" == "$q" ]] && { printf '%s|%s' "$name" "$id"; return 0; }
+    [[ "$name" == "$q"* ]] && pre+=("$name|$id")
+  done < <(tmux list-sessions -F '#{session_name}|#{session_id}' 2>/dev/null)
+  ((${#pre[@]} == 0)) && refuse "no session matching '$q'"
+  ((${#pre[@]} >  1)) && refuse "'$q' is ambiguous: ${pre[*]%%|*}"
+  printf '%s' "${pre[0]}"
+}
+
+# UUID -> "name|sid", by the same registry-first join `list --json` performs, so
+# the id a caller read out of `list --json` is the id that addresses a session
+# here. Returns 1 when nothing carries it — the caller decides whether that is a
+# refusal or a 404-shaped answer.
+#
+# Name matching is deliberately absent: names rename and drift on both sides, and
+# the whole point of --session-id is that it does not (see docs/field-notes.md).
+#
+# One id can be carried by TWO tmux sessions, and the one with Claude in it wins.
+# A session whose Claude exited leaves its tmux session behind as a bare shell
+# that still carries @cc_session_id, and a session resumed on that id (`claude
+# --resume`) runs beside it under another name — and tmux lists the dead one
+# first. First match resolved every drive verb to the shell and refused with
+# exit 5 while the session was live next door, and a stop by id killed the shell
+# and reported success (2026-10-01). The bare shell is
+# still the answer when it is the only one, because "it exited" is the right
+# refusal for an id nothing else carries.
+resolve_uuid() {
+  local want="$1" s sid exited=""
+  load_session_registry
+  while IFS='|' read -r s sid; do
+    [[ -z "$sid" ]] && continue
+    [[ "$(uuid_of_sid "$sid")" == "$want" ]] || continue
+    if awk -F'|' '$2 == "claude" { found = 1 } END { exit !found }' <<<"$(scan_panes "$sid")"; then
+      printf '%s|%s' "$s" "$sid"; return 0
+    fi
+    [[ -z "$exited" ]] && exited="$s|$sid"
+  done < <(tmux list-sessions -F '#{session_name}|#{session_id}' 2>/dev/null)
+  [[ -n "$exited" ]] || return 1
+  printf '%s' "$exited"
+}
+
+# The live session UUID behind one tmux session id, empty when none is derivable.
+#
+# Registry first, @cc_session_id only as fallback — the option is a LAUNCH id and
+# a /clear or a --fork-session moves the live id without updating it. This is the
+# same order cmd_list uses; it is a function so the two cannot drift apart.
+uuid_of_sid() {
+  local sid="$1" cpid uuid=""
+  load_session_registry
+  cpid="$(scan_claude_pid "$(scan_panes "$sid")")"
+  [[ -n "$cpid" ]] && uuid="${REG_SESSION_ID[$cpid]:-}"
+  [[ -z "$uuid" ]] && uuid="$(opt "$sid" @cc_session_id)"
+  printf '%s' "$uuid"
+}
+
+# Does any live Claude process anywhere on this machine carry this session id?
+#
+# Asked only when resolve_uuid found no tmux session for it, and the answer is
+# what separates exit 5 from exit 4: a `claude daemon` session has a registry
+# entry and a transcript and no pane at all. Reading the registry rather than
+# tmux is the whole point — this is the one question tmux structurally cannot
+# answer.
+uuid_is_live() {
+  local want="$1" pid
+  load_session_registry
+  for pid in "${!REG_SESSION_ID[@]}"; do
+    [[ "${REG_SESSION_ID[$pid]}" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+opt() { tmux show-options -t "$1" -qv "$2" 2>/dev/null; }
+
+# --------------------------------------------------------------- pane state
+
+# Genuinely empty: exited, or a bare shell with no child process.
+pane_is_empty() {
+  local dead="$1" cmd="$2" pid="$3"
+  [[ "$dead" == "1" ]] && return 0
+  [[ "$cmd" =~ $SHELL_RE ]] || return 1
+  [[ -z "$(pgrep -P "$pid" 2>/dev/null)" ]]
+}
+
+# -s covers every window in the session, not just the active one.
+panes_of() { tmux list-panes -s -t "$1" -F "$2" 2>/dev/null; }
+
+# pane_current_command reports the pane's FOREGROUND process. ccdrive launches
+# `claude ...; exec $SHELL -l` so that the pane survives Claude exiting, which
+# means the foreground process is the wrapper shell and Claude is a descendant.
+# Walk the tree rather than trusting the foreground name.
+pane_claude_pid() {
+  local cur k
+  local -a queue=("$1") kids=()
+  while ((${#queue[@]})); do
+    cur="${queue[0]}"; queue=("${queue[@]:1}")
+    [[ "$(cat "/proc/$cur/comm" 2>/dev/null)" == claude ]] && { printf '%s' "$cur"; return 0; }
+    mapfile -t kids < <(pgrep -P "$cur" 2>/dev/null)
+    ((${#kids[@]})) && queue+=("${kids[@]}")
+  done
+  return 1
+}
+
+# Emits one record per pane:  pane_id|claude|empty|<command>, then the Claude
+# pid (empty when there is none), then the path. Path stays LAST because a
+# directory may legitimately contain "|" and consumers read it as the remainder.
+# The Claude pid is carried here so callers that need it (the registry join in
+# `list --json`) do not have to walk the process tree a second time.
+scan_panes() {
+  local pane dead cmd pid path kind cpid
+  while IFS='|' read -r pane dead cmd pid path; do
+    [[ -z "$pane" ]] && continue
+    cpid="$(pane_claude_pid "$pid" 2>/dev/null)" || cpid=""
+    if   [[ -n "$cpid" || "$cmd" == claude ]]; then kind=claude
+    elif pane_is_empty "$dead" "$cmd" "$pid"; then kind=empty
+    else kind="$cmd"
+    fi
+    printf '%s|%s|%s|%s\n' "$pane" "$kind" "$cpid" "$path"
+  done < <(panes_of "$1" '#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_pid}|#{pane_current_path}')
+}
+
+claude_pane() {
+  local p
+  p="$(scan_panes "$1" | awk -F'|' '$2 == "claude" { print $1; exit }')"
+  [[ -n "$p" ]] || return 1
+  printf '%s' "$p"
+}
+
+# First Claude pid in a session, out of an already-computed scan_panes block.
+scan_claude_pid() { awk -F'|' '$2 == "claude" && $3 != "" { print $3; exit }' <<<"$1"; }
+
+# busy | permission | idle, read from the screens of an already-known set of
+# Claude panes. Factored out of session_state because the driving verbs re-read
+# state a second later to say what their injection did, and a full session_state
+# would charge them another scan_panes — a process-tree walk per pane — to
+# rediscover panes they are already holding. One implementation of the
+# spinner/dialog reading, two callers.
+claude_panes_state() {
+  local pane buf act now state=idle
+  now="$(date +%s)"
+  for pane in "$@"; do
+    buf="$(tmux capture-pane -p -t "$pane" 2>/dev/null | screen_tail)"
+    # permission wins and stops the loop: a session blocked on a dialog is
+    # blocked whatever the other panes are doing.
+    #
+    # It is decided by the dialog PARSER, not by a phrase match, and the two
+    # disagree in both directions. An AskUserQuestion asks "Which colour do you
+    # prefer?" — no "Do you want to" anywhere — and was reported `idle` while
+    # the session sat blocked on it, which is the state a caller waiting on a
+    # human pins on. Meanwhile a model answer that ends "Do you
+    # want to proceed?" above a numbered list matched the old phrase list
+    # exactly, and a false `permission` refuses every prompt sent to a session
+    # that is not blocked at all. The parser needs the dialog chrome AND a
+    # consecutive option run, so it says no to the essay and yes to the question.
+    parse_dialog "$buf"
+    ((DIALOG_PRESENT)) && { printf 'permission'; return; }
+    if grep -qiE "$BUSY_RE" <<<"$buf"; then state=busy; continue; fi
+    # No spinner is not the same as not working — see BUSY_ACTIVITY_S. A window
+    # that produced output a moment ago is a window with an answer streaming
+    # into it, which is the phase the screen says nothing about.
+    act="$(tmux display-message -p -t "$pane" '#{window_activity}' 2>/dev/null)"
+    [[ -n "$act" && "$act" =~ ^[0-9]+$ ]] &&
+      (( now - act <= BUSY_ACTIVITY_S )) && state=busy
+  done
+  printf '%s' "$state"
+}
+
+# busy | permission | idle | empty | <command>
+# $2 is an optional pre-computed scan_panes block, so a caller that already has
+# one (cmd_list) is not charged a second process-tree walk. Callers that poll
+# for a state change (cmd_stop) must omit it and get a fresh scan.
+session_state() {
+  local sid="$1" pane kind cpid path
+  local has_claude=0 all_empty=1 other=""
+  local -a claude_panes=()
+  local scan="${2-}"
+  [[ $# -ge 2 ]] || scan="$(scan_panes "$sid")"
+  while IFS='|' read -r pane kind cpid path; do
+    [[ -z "$pane" ]] && continue
+    case "$kind" in
+      claude) has_claude=1; all_empty=0; claude_panes+=("$pane") ;;
+      empty)  ;;
+      *)      all_empty=0; [[ -z "$other" ]] && other="$kind" ;;
+    esac
+  done <<<"$scan"
+
+  if ((has_claude)); then claude_panes_state "${claude_panes[@]}"
+  elif ((all_empty)); then printf 'empty'
+  else printf '%s' "${other:-other}"
+  fi
+}
+
+# Best-effort metadata for sessions ccdrive did not start. For sessions it did
+# start the @cc_* option always wins.
+guess_project() {
+  local p
+  # Strips the first three fields to leave the path, which is everything after
+  # them — a directory may contain "|". Written out rather than as "{3}":
+  # mawk 1.3.4, the default awk here, silently ignores interval expressions.
+  p="$(scan_panes "$1" \
+       | awk -F'|' '$2 == "claude" { sub(/^[^|]*\|[^|]*\|[^|]*\|/, ""); print; exit }')"
+  [[ -z "$p" ]] && p="$(panes_of "$1" '#{pane_current_path}' | head -1)"
+  [[ -n "$p" ]] || return 1
+  # The basename of the pane's directory, which is how `start` names a project
+  # too. A session ccdrive DID start carries @cc_project.
+  basename "$p"
+}
+
+# Reads the live model off Claude's status line ("Opus 5 · xhigh · ...").
+# Cosmetic, but it does reflect a runtime /model switch that --model would not.
+guess_model() {
+  local pane line
+  pane="$(claude_pane "$1")" || return 1
+  line="$(tmux capture-pane -p -t "$pane" 2>/dev/null \
+          | grep -E '^[[:space:]]*[A-Za-z]+ [0-9][0-9.]*[[:space:]]*·' | tail -1)"
+  [[ -n "$line" ]] || return 1
+  line="${line#"${line%%[![:space:]]*}"}"
+  printf '%s' "$(family "${line%% *}")"
+}
+
+human_age() {
+  local secs="$1"
+  if   ((secs < 90));     then printf '%ds' "$secs"
+  elif ((secs < 5400));   then printf '%dm' "$((secs / 60))"
+  elif ((secs < 172800)); then printf '%dh' "$((secs / 3600))"
+  else printf '%dd' "$((secs / 86400))"
+  fi
+}
+
+print_table() {
+  awk -F'\t' '
+    { for (i = 1; i <= NF; i++) { if (length($i) > w[i]) w[i] = length($i); c[NR, i] = $i }
+      if (NF > n) n = NF; rows = NR }
+    END { for (r = 1; r <= rows; r++) { line = ""
+            for (i = 1; i <= n; i++) { pad = w[i] - length(c[r, i]); s = c[r, i]
+              if (i < n) { while (pad-- > 0) s = s " "; line = line s "  " } else line = line s }
+            sub(/ +$/, "", line); print line } }'
+}
+
+# ---------------------------------------------------------------------- json
+#
+# Reads NUL-separated field values on stdin and writes one JSON array. Fields
+# arrive flat and are grouped by the number of "key:type" arguments given.
+#
+# NUL is the separator because it is the one byte a bash string cannot hold, so
+# no session name, project path or registry name — which really do contain
+# spaces, colons and newlines out there — can forge a field boundary. Building
+# the JSON by hand in bash would put that quoting burden on every call site.
+#
+#   s  string, empty -> null      i  integer, empty or unparsable -> null
+#   b  boolean, "1" is true       a  array, comma-separated, empty -> []
+json_rows() {
+  python3 -c '
+import json, sys
+spec = [a.split(":", 1) for a in sys.argv[1:]]
+raw = sys.stdin.buffer.read().split(b"\x00")
+if raw and raw[-1] == b"": raw.pop()
+vals = [b.decode("utf-8", "replace") for b in raw]
+n = len(spec)
+out = []
+for i in range(0, len(vals) - n + 1, n):
+    rec = {}
+    for (k, t), v in zip(spec, vals[i:i + n]):
+        if t == "i":
+            try: rec[k] = int(v)
+            except ValueError: rec[k] = None
+        elif t == "b": rec[k] = (v == "1")
+        elif t == "a": rec[k] = v.split(",") if v else []
+        else:          rec[k] = v if v else None
+    out.append(rec)
+json.dump(out, sys.stdout, indent=2)
+sys.stdout.write("\n")
+' "$@"
+}
+
+# printf '%s\0' with an empty array still emits one NUL, which json_rows would
+# read as a row of empty fields. Every --json path routes zero rows here.
+json_none() { printf '[]\n'; }
+
+# One JSON object rather than an array, for the verbs that act on exactly one
+# thing (every verb here but list). A one-element array was the alternative and it makes
+# every caller index into a collection to ask a question with one answer.
+#
+# It is json_rows plus an unwrap, deliberately, rather than a second copy of the
+# type-coercion rules: two implementations of "empty string means null" would
+# drift the first time one of them learned a new type.
+json_obj() {
+  json_rows "$@" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+json.dump(d[0] if d else {}, sys.stdout, indent=2)
+sys.stdout.write("\n")
+'
+}
+
+# The one NESTED shape in this contract, and the reason it has to exist.
+#
+# json_rows is flat by design — a row is a record of scalars — and its array
+# type (`:a`) splits on commas. A dialog's options are a list of pairs inside
+# one record, and their labels routinely contain commas: "Yes, and don't ask
+# again for npm test commands". Sent through `:a`, that one label becomes two
+# options, and the caller renders a choice the human never saw. The options are
+# to reach a caller as presented, never as a hardcoded set, so an option list
+# that can silently gain an entry in transit is not a shape this verb may use.
+#
+# Reads NUL-separated: nine scalars, then key/label pairs to the end.
+json_dialog() {
+  python3 -c '
+import json, sys
+raw = sys.stdin.buffer.read().split(b"\x00")
+if raw and raw[-1] == b"": raw.pop()
+v = [b.decode("utf-8", "replace") for b in raw]
+v += [""] * (9 - len(v))
+name, tmux_id, sid, pane, kind, question, selected, fp, present = v[:9]
+rest = v[9:]
+opts = [{"key": rest[i], "label": rest[i + 1]} for i in range(0, len(rest) - 1, 2)]
+json.dump({
+    "name": name or None, "tmux_id": tmux_id or None, "session_id": sid or None,
+    "pane": pane or None, "kind": kind or None, "question": question or None,
+    "selected": selected or None, "fingerprint": fp or None,
+    "present": present == "1", "options": opts,
+}, sys.stdout, indent=2)
+sys.stdout.write("\n")
+'
+}
+
+# --------------------------------------------------------------- verbs
+
+cmd_start() {
+  # "default" means no --permission-mode is passed at all, so Claude Code's own
+  # default applies (including whatever the user's settings make it). --bypass
+  # and --plan are the two modes this verb will set.
+  local dir_q="" model="$DEFAULT_MODEL" perm="default" json=0 a
+  local -a extra=()
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --bypass)        perm="bypassPermissions" ;;
+      --plan)          perm="plan" ;;
+      --model|-m)      model="${1:?--model needs a value}"; shift ;;
+      # Before the -* catch-all, which forwards unknown flags to claude. Below
+      # it, `ccdrive start x --json` would have started a session and handed
+      # `--json` to Claude, which is a bad afternoon.
+      --json)          json=1 ;;
+      --)              extra+=("$@"); break ;;
+      -*)              extra+=("$a") ;;
+      *)               if [[ -z "$dir_q" ]]; then dir_q="$a"; else model="$a"; fi ;;
+    esac
+  done
+  [[ -z "$dir_q" ]] && refuse "usage: ccdrive start <dir> [model] [--bypass|--plan] [--json] [-- <claude args>]"
+  # Checked before anything is created: a session started and then not reportable
+  # is worse than one never started.
+  ((json)) && { command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"; }
+
+  # The same rule, applied to the thing the session IS. The launch command runs
+  # inside the pane, so a missing `claude` is not an error ccdrive sees: tmux creates
+  # the session, the pane's shell prints "claude: command not found", the
+  # fallback `exec $SHELL -l` leaves a bare shell behind, and ccdrive reports a
+  # perfectly healthy session that will never hold a Claude. The only signal is
+  # the state going `empty` a second later, which reads like a session that
+  # exited normally.
+  #
+  # This is not hypothetical. A caller running as a systemd user unit has a PATH
+  # with no ~/.local/bin in it, so every session one such caller started was
+  # born dead, and nothing noticed until it tried to type into one. Checking
+  # here makes the failure a refusal naming the binary and the PATH, at the
+  # moment of the mistake.
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 ||
+    refuse "'$CLAUDE_BIN' is not on PATH, so the session would start and immediately exit; PATH=$PATH (set CCDRIVE_CLAUDE_BIN to an absolute path, or fix the caller's PATH)"
+
+  local proj dir family_word uuid name sid
+  dir="$(resolve_dir "$dir_q")" || exit $?
+  proj="$(basename "$dir")"
+  family_word="$(family "$model")"
+  uuid="$(new_uuid)"
+  # Two directories with the same basename produce two similar session names
+  # distinguished by the uuid4 suffix, which is what that suffix is for.
+  name="$(slugify "$proj")-$family_word-${uuid:0:4}"
+
+  # "-$n", not ".$n": tmux rewrites "." in a session name, so a dotted suffix
+  # would leave us printing a name tmux does not actually hold.
+  local n=2 base="$name"
+  while sid_alive "$name"; do name="$base-$n"; ((n++)); done
+
+  local -a args=("$CLAUDE_BIN" --session-id "$uuid" --model "$model")
+  [[ "$perm" == default ]] || args+=(--permission-mode "$perm")
+  ((${#extra[@]})) && args+=("${extra[@]}")
+
+  local q="" arg
+  for arg in "${args[@]}"; do q+=" $(printf '%q' "$arg")"; done
+  # Fall back to a login shell when Claude exits, so the pane becomes a reapable
+  # bare shell rather than silently destroying the session.
+  local launch="${q# }; exec ${SHELL:-/bin/bash} -l"
+
+  # When no tmux server is running, new-session starts one as a child of this
+  # process, and it keeps this process's cgroup (docs/field-notes.md).
+  sid="$(tmux new-session -d -P -F '#{session_id}' -s "$name" -c "$dir" "$launch" 2>&1)" \
+    || die "tmux failed to create '$name': $sid"
+
+  # @cc_project is the name a human reads; @cc_project_path is the directory,
+  # the one anything joins on.
+  tmux set-option -t "$sid" @cc_project      "$proj"     >/dev/null
+  tmux set-option -t "$sid" @cc_project_path "$dir"      >/dev/null
+  tmux set-option -t "$sid" @cc_model      "$model"      >/dev/null
+  tmux set-option -t "$sid" @cc_session_id "$uuid"       >/dev/null
+  tmux set-option -t "$sid" @cc_permission "$perm"       >/dev/null
+  tmux set-option -t "$sid" @cc_started    "$(date +%s)" >/dev/null
+
+  if ((json)); then
+    # session_id is the id this session was launched with, and for a session
+    # created one line ago that is also the id it is writing to — the launch-id
+    # trap needs a /clear or a --fork-session to spring, and neither has had time.
+    # A caller that holds this id for longer than a turn should re-read it from
+    # `list --json`, which resolves through the registry.
+    printf '%s\0' "$name" "$sid" "$proj" "$model" "$perm" "$uuid" "$dir" | json_obj \
+      name:s tmux_id:s project:s model:s perms:s session_id:s dir:s
+    return
+  fi
+
+  printf 'started %s  (%s · %s · %s)\n' "$name" "$proj" "$model" "$perm"
+  printf '  attach:  tmux attach -t %s\n' "$name"
+  printf '  resume:  claude --resume %s\n' "$uuid"
+}
+
+cmd_list() {
+  local json=0 a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json) json=1 ;;
+      *)      die "usage: ccdrive list [--json]" ;;
+    esac
+  done
+  if ((json)); then
+    command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"
+    load_session_registry
+  fi
+
+  local -a rows=() jrows=()
+  local s sid created attach now state detail age proj model perm quiet scan cpid uuid
+  now="$(date +%s)"
+  while IFS='|' read -r s sid attach created; do
+    [[ -z "$s" ]] && continue
+    # One scan per session, shared by the state check and the registry join.
+    scan="$(scan_panes "$sid")"
+    state="$(session_state "$sid" "$scan")"
+    proj="$(opt "$sid" @cc_project)"
+    model="$(opt "$sid" @cc_model)"
+    perm="$(opt "$sid" @cc_permission)"
+    [[ -z "$proj" ]]  && proj="$(guess_project "$sid" || true)"
+    [[ -z "$model" ]] && model="$(guess_model "$sid" || true)"
+    quiet=$((now - created))
+    age="$(human_age "$quiet")"
+
+    if ((json)); then
+      # Live id first, launch id only as a fallback — see load_session_registry.
+      # Every step of the join degrades to empty rather than failing the run.
+      cpid="$(scan_claude_pid "$scan")"
+      uuid=""
+      [[ -n "$cpid" ]] && uuid="${REG_SESSION_ID[$cpid]:-}"
+      [[ -z "$uuid" ]] && uuid="$(opt "$sid" @cc_session_id)"
+      # session_state returns the concrete command for anything that is neither
+      # Claude nor an empty pane. The enum keeps that out of `state`, so it
+      # moves to state_detail rather than being lost; null for the four known
+      # states, which have no detail to carry.
+      detail=""
+      case "$state" in
+        busy|permission|idle|empty) ;;
+        *) detail="$state"; state=other ;;
+      esac
+      # session_attached is a COUNT of attached clients, not a flag; "2" is
+      # attached. Normalized here (and in the table below) so the boolean is
+      # "anyone attached", which is the question being asked.
+      jrows+=("$s" "$sid" "$proj" "$model" "$state" "$detail" \
+              "$quiet" "$perm" "$((attach > 0 ? 1 : 0))" "$uuid")
+      continue
+    fi
+
+    [[ -z "$proj" ]]  && proj='-'
+    [[ -z "$model" ]] && model='-'
+    [[ "$perm" == "bypassPermissions" ]] && perm="bypass"
+    [[ -z "$perm" ]] && perm='-'
+    [[ "${attach:-0}" -gt 0 ]] && attach="yes" || attach="no"  # a count: 2 clients is still attached
+    rows+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+      "$s" "$proj" "$model" "$state" "$age" "$perm" "$attach")")
+  done < <(tmux list-sessions -F '#{session_name}|#{session_id}|#{session_attached}|#{session_activity}' 2>/dev/null)
+
+  if ((json)); then
+    ((${#jrows[@]} == 0)) && { json_none; return; }
+    printf '%s\0' "${jrows[@]}" | json_rows \
+      name:s tmux_id:s project:s model:s state:s state_detail:s \
+      quiet_s:i perms:s attached:b session_id:s
+    return
+  fi
+
+  ((${#rows[@]} == 0)) && { echo "no tmux sessions"; return; }
+  { printf 'SESSION\tPROJECT\tMODEL\tSTATE\tQUIET\tPERMS\tATTACHED\n'
+    printf '%s\n' "${rows[@]}"; } | print_table
+}
+
+# stop_type_exit <pane>: put "/exit" in an EMPTY composer and submit it. Returns
+# 0 when the Enter was pressed and 1 when nothing was submitted.
+#
+# THE COMPOSER IS EMPTIED FIRST. A stop that dies between typing "/exit" and
+# pressing Enter leaves "/exit" sitting in the composer, and the next stop then
+# typed a second one after it: "/exit/exit" is no command, so its Enter sent it
+# to the model as a prompt, and an old session reloaded its whole context to
+# answer it (305,837 tokens written to cache for one, 2026-10-18). It happened
+# five times in a fortnight, every time because a caller's request was
+# cancelled when its reader moved to another page and the caller killed the
+# stop mid-flight. That caller no longer does that; this is the half that does
+# not depend on it, and it holds for a draft a human left too.
+#
+# The Enter goes only to a composer that reads back as exactly "/exit", and the
+# first read and the clear are send's own primitives (composer_read,
+# composer_clear). No composer on screen (a dialog the interrupt did not
+# dismiss, Claude already gone) means nothing is typed. The kill that follows a
+# failed attempt is still a clean exit for Claude, which ends on the hangup.
+stop_type_exit() {
+  local pane="$1" t_last
+  composer_read "$pane" empty "/exit"
+  if [[ "$CR_VERDICT" == none ]]; then
+    sleep "$DRIVE_READBACK_SETTLE"
+    composer_read "$pane" empty "/exit"
+  fi
+  case "$CR_VERDICT" in
+    empty) ;;
+    # One round, not send's three: this is a leftover of a word or two, and a
+    # stop that spends long clearing is a stop whose caller gives up on it.
+    text)  DRIVE_CLEAR_ROUNDS=1 composer_clear "$pane" "/exit" 100 0 || return 1 ;;
+    *)     return 1 ;;
+  esac
+  tmux send-keys -t "$pane" -l '/exit' 2>/dev/null || return 1
+  t_last="$(now_us)"
+  sleep "$DRIVE_READBACK_SETTLE"
+  composer_read "$pane" check "/exit"
+  if [[ "$CR_VERDICT" == mismatch* ]]; then
+    sleep "$DRIVE_READBACK_RECHECK"
+    composer_read "$pane" check "/exit"
+  fi
+  [[ "$CR_VERDICT" == ok ]] || return 1
+  # Enter MUST be a separate send-keys call, no sooner than DRIVE_SUBMIT_PAUSE
+  # after the text. Bundled as `send-keys '/exit' Enter`, the TUI receives the
+  # newline before it has processed the text and the command just sits
+  # unsubmitted in the composer.
+  submit_floor "$t_last"
+  tmux send-keys -t "$pane" Enter 2>/dev/null || return 1
+  return 0
+}
+
+cmd_stop() {
+  local json=0 uuid="" confirm="" q="" a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json)         json=1 ;;
+      --session-id)   [[ $# -ge 1 ]] || refuse "--session-id needs a value"; uuid="$1"; shift ;;
+      --confirm-name) [[ $# -ge 1 ]] || refuse "--confirm-name needs a value"; confirm="$1"; shift ;;
+      -*)             refuse "usage: ccdrive stop <session> | ccdrive stop --session-id <uuid> [--confirm-name <name>] [--json]" ;;
+      *)              [[ -z "$q" ]] && q="$a" || refuse "ccdrive stop takes one session" ;;
+    esac
+  done
+  ((json)) && { command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"; }
+
+  local resolved s sid state pane i interrupted=0
+  if [[ -n "$uuid" ]]; then
+    # Addressing by UUID is the contract for a program: names are display
+    # strings that rename on either side, ids are not.
+    resolved="$(resolve_uuid "$uuid")" || no_session "no live session with id '$uuid'"
+    s="${resolved%%|*}"; sid="${resolved##*|}"
+  elif [[ -n "$q" ]]; then
+    resolved="$(resolve_session "$q")" || exit $?
+    s="${resolved%%|*}"; sid="${resolved##*|}"
+    # Resolved before anything is sent: after the kill there is no process to
+    # read a registry entry off, and a caller that asked for JSON still wants to
+    # know which session it just stopped.
+    ((json)) && uuid="$(uuid_of_sid "$sid")"
+  else
+    refuse "usage: ccdrive stop <session> | ccdrive stop --session-id <uuid> [--confirm-name <name>]"
+  fi
+
+  # Confirm-by-name, checked HERE rather than in the caller, and against the name
+  # the id resolves to at THIS moment. That is the whole value of the ritual: a
+  # rename between whatever the caller rendered and now refuses (exit 3) instead
+  # of sending /exit to a session the caller never meant. Comparing the typed
+  # name against a name the caller itself supplied would check a string against
+  # itself.
+  if [[ -n "$confirm" && "$confirm" != "$s" ]]; then
+    mismatch "session $sid is named '$s', not '$confirm' — refusing to stop it"
+  fi
+
+  state="$(session_state "$sid")"
+  pane="$(claude_pane "$sid" || true)"
+
+  if [[ -n "$pane" ]]; then
+    # /exit is only a command at an interactive prompt; mid-turn it would land
+    # in the composer as literal text. Interrupt first.
+    if [[ "$state" == busy || "$state" == permission ]]; then
+      interrupted=1
+      ((json)) || printf 'stop %s: %s — interrupting first\n' "$s" "$state"
+      tmux send-keys -t "$pane" Escape 2>/dev/null; sleep 0.4
+      tmux send-keys -t "$pane" C-c    2>/dev/null; sleep 0.8
+      tmux send-keys -t "$pane" C-c    2>/dev/null; sleep 0.8
+    fi
+    # Only a composer that reads exactly "/exit" gets the Enter. When that
+    # cannot be had, nothing is submitted and the kill below ends the session.
+    if stop_type_exit "$pane"; then
+      for ((i = 0; i < 20; i++)); do
+        sid_alive "$s" || break
+        [[ "$(session_state "$sid")" == empty ]] && break
+        sleep 0.5
+      done
+    fi
+  fi
+
+  sid_alive "$s" && tmux kill-session -t "$sid" 2>/dev/null
+  sid_alive "$s" && die "could not stop '$s'"
+
+  if ((json)); then
+    # stopped is always true on exit 0 — a stop that did not stop exits 1 above.
+    # It is in the payload anyway so the record reads as a statement rather than
+    # as an absence of one.
+    printf '%s\0' "$s" "$sid" "$uuid" "$state" "$interrupted" 1 | json_obj \
+      name:s tmux_id:s session_id:s was_state:s interrupted:b stopped:b
+    return
+  fi
+  printf 'stopped %s\n' "$s"
+}
+
+# ------------------------------------------------------------------- driving
+#
+# send and interrupt put input INTO a session, where every verb above this line
+# only reads one or ends one. The rules that follow are the difference.
+#
+# Everything here targets a pane id (%N) resolved in this same invocation, never
+# a name and never a session id carried over from a listing the caller rendered
+# some seconds ago. A pane that has gone away between the listing and now is the
+# whole risk: input aimed at a stale target does not fail, it lands somewhere.
+
+# How long to let the TUI react before re-reading the screen. Measured against a
+# live Claude Code 2.1.247 pane: the composer clears and the spinner appears well
+# inside 1 s. This is a settle, not a timeout — nothing fails when it is too
+# short, the reported state is just the one from a moment earlier.
+DRIVE_SETTLE="${CCDRIVE_DRIVE_SETTLE:-1.0}"
+
+# Between the text and the Enter that submits it. NOT optional and not tunable
+# down to zero: `send-keys 'text' Enter` as one call loses the submit entirely —
+# the TUI receives the newline before it has processed the text and the message
+# sits unsent in the composer (see docs/field-notes.md).
+DRIVE_SUBMIT_PAUSE="${CCDRIVE_DRIVE_SUBMIT_PAUSE:-0.5}"
+
+# The size of one piece of a long message, and the pause between pieces (see
+# pane_paste_submit). The size is half of Claude Code's 800-character paste
+# threshold and must stay there or under. The pause is short because this is the
+# attempt nearly every send makes, and nothing measured says a longer one helps
+# (see THE READ-BACK below).
+DRIVE_PIECE_CHARS="${CCDRIVE_DRIVE_PIECE_CHARS:-400}"
+DRIVE_PIECE_PAUSE="${CCDRIVE_DRIVE_PIECE_PAUSE:-0.05}"
+
+# The one retry after a failed read-back pastes smaller and slower: at most 250
+# characters, so that even three pieces read together (750) stay under the
+# 800-character paste detector, 0.3 s apart.
+DRIVE_RETRY_PIECE_CHARS="${CCDRIVE_DRIVE_RETRY_PIECE_CHARS:-250}"
+DRIVE_RETRY_PIECE_PAUSE="${CCDRIVE_DRIVE_RETRY_PIECE_PAUSE:-0.3}"
+
+# After the last piece: how long before the composer is read back, and how long
+# before a read that disagreed is taken once more. The second read is what keeps
+# a TUI that is merely slow to draw the last piece from costing a retry.
+DRIVE_READBACK_SETTLE="${CCDRIVE_DRIVE_READBACK_SETTLE:-0.3}"
+DRIVE_READBACK_RECHECK="${CCDRIVE_DRIVE_READBACK_RECHECK:-0.7}"
+
+# Clearing a composer that failed the read-back: up to this many rounds of
+# Ctrl-E then Ctrl-U/Backspace pairs, each watched every DRIVE_CLEAR_SETTLE until
+# the composer reads empty or stops changing, before anything else is typed.
+DRIVE_CLEAR_SETTLE="${CCDRIVE_DRIVE_CLEAR_SETTLE:-0.5}"
+DRIVE_CLEAR_ROUNDS="${CCDRIVE_DRIVE_CLEAR_ROUNDS:-3}"
+[[ "$DRIVE_CLEAR_ROUNDS" =~ ^[1-9][0-9]*$ ]] || DRIVE_CLEAR_ROUNDS=3
+
+# One JSON line per send: every read-back, every clear, every piece boundary,
+# and NEVER a character of the message or of the screen. Set it empty to turn
+# the log off. It is how the trigger of a garbled send gets found, so it records
+# what a reader would need to correlate a failure with load, size and timing.
+SEND_LOG="${CCDRIVE_SEND_LOG-${XDG_STATE_HOME:-$HOME/.local/state}/ccdrive/send.log}"
+
+# Between the arrow keys that move a menu's cursor (see menu_select). One key
+# per send-keys call, so each reaches the TUI as its own read rather than
+# depending on how it splits one chunk holding several escape sequences.
+DRIVE_KEY_PAUSE="${CCDRIVE_DRIVE_KEY_PAUSE:-0.15}"
+
+# Resolve a session UUID to a pane that can be typed into, or exit saying why.
+#
+# Sets DRIVE_NAME, DRIVE_SID, DRIVE_PANES (every Claude pane in the session, in
+# tmux order) and DRIVE_STATE (the state at resolution, before anything is sent).
+# DRIVE_PANES[0] is the injection target; the rest are read for state, because a
+# session with Claude in two windows is still one session and its state is the
+# union.
+DRIVE_NAME=""; DRIVE_SID=""; DRIVE_STATE=""
+declare -a DRIVE_PANES=()
+drive_resolve() {
+  local uuid="$1" resolved scan pane kind cpid path
+  local -a panes=()
+  [[ -n "$uuid" ]] || refuse "driving a session needs --session-id <uuid>"
+  if ! resolved="$(resolve_uuid "$uuid")"; then
+    # Exit 5, not 4, when Claude's own registry knows the id: the session is
+    # alive and being written to, it just has no pane. A caller turns this into
+    # a `no_pane` refusal, which has to happen BEFORE anything is attempted —
+    # which is why this check is here, ahead of every send-keys in this file,
+    # rather than in a caller.
+    uuid_is_live "$uuid" &&
+      no_pane "session '$uuid' is live but has no tmux pane — a daemon session (claude daemon); there is nothing to type into"
+    no_session "no live session with id '$uuid'"
+  fi
+  DRIVE_NAME="${resolved%%|*}"; DRIVE_SID="${resolved##*|}"
+
+  scan="$(scan_panes "$DRIVE_SID")"
+  while IFS='|' read -r pane kind cpid path; do
+    [[ "$kind" == claude ]] && panes+=("$pane")
+  done <<<"$scan"
+  # A tmux session whose Claude has exited is the same fact as a ghost from the
+  # caller's side — there is a session and nowhere to type — so it is the same
+  # code. The message says which one it is.
+  ((${#panes[@]})) ||
+    no_pane "session '$DRIVE_NAME' has no Claude pane: it exited, and the pane is a bare shell"
+
+  DRIVE_PANES=("${panes[@]}")
+  DRIVE_STATE="$(claude_panes_state "${DRIVE_PANES[@]}")"
+}
+
+# Normalise a message so that NOTHING but printable characters and LF is ever
+# handed to the composer. This runs before the message is pieced, so the pieces,
+# the read-back's expected text and the submitted text are all the cleaned form.
+#
+# WHY. paste_into stages the bytes with `load-buffer` and `paste-buffer -r` — no
+# bracketed-paste markers (see pane_paste_submit's WHY -r AND NOT -p) — so every
+# byte reaches the pane as a KEYSTROKE, not as inert pasted text. The composer
+# does not insert control bytes; it acts on them. A `\t` is the Tab key, which
+# the composer binds to completion, ghost-text accept, focus navigation and a
+# "toggle thinking" hint depending on what is under the cursor (read out of the
+# 2.1.300 binary, and measured live): a tabbed message pasted in one piece came
+# back with every Tab turned into four spaces and a stray leading newline, and
+# the same message pasted in pieces lost almost all of its text, because a Tab
+# landing after a token opened a picker that swallowed the bytes that followed.
+# The read-back is whitespace-blind (it has to be — the composer wraps and tmux
+# composes accents), so the one-piece corruption passed the check and was
+# submitted as the user's words; the pieced corruption failed `tail` and refused
+# every multi-line tabbed message deterministically (both arms October 2026).
+# `\r` is Enter and would submit mid-paste; the other C0/C1 controls are each a
+# binding or a no-op, none of them the character they look like.
+#
+# So, before anything is staged:
+#   * CR and CRLF fold to LF — a line break, never a submit (the retry would
+#     otherwise submit the part before a stray CR a second time);
+#   * each TAB becomes FOUR spaces. Four because that is what this composer
+#     already renders a Tab as, what this user's earlier transcripts show after
+#     a list marker, and enough to keep tab-separated columns from running
+#     together — the message reads the same, and no completion fires;
+#   * every other C0 (incl. DEL) and C1 control is dropped.
+# The counts go in the send log (counts, never the characters).
+#
+# Sets NORM_MSG (the cleaned message, byte-exact), NORM_TABS and NORM_CONTROLS.
+# The work is in python3 — which `send` already requires for the read-back — so
+# the C1 range is handled by code point rather than by guessing bytes under an
+# unknown locale. The trailing-x trick preserves a message's own trailing LFs,
+# which command substitution would otherwise strip.
+IFS= read -r -d '' NORMALIZE_PY <<'PY'
+import sys
+b = sys.stdin.buffer.read().decode("utf-8", "replace")
+tabs = controls = 0
+out = []
+prev_cr = False                            # the last char was a CR, so a LF now
+for ch in b:                               # is the LF of a CRLF, not a second break
+    o = ord(ch)
+    if ch == "\t":
+        tabs += 1
+        out.append("    ")
+        prev_cr = False
+    elif ch == "\r":                       # CR, lone or the CR of a CRLF: one LF
+        out.append("\n")
+        prev_cr = True
+        continue
+    elif ch == "\n":
+        if not prev_cr:                    # a CRLF's LF is absorbed into its CR
+            out.append("\n")
+        prev_cr = False
+    elif o < 0x20 or o == 0x7f or 0x80 <= o <= 0x9f:
+        controls += 1                      # a keystroke the composer would act on
+        prev_cr = False
+    else:
+        out.append(ch)
+        prev_cr = False
+sys.stdout.write("%d %d\n" % (tabs, controls))
+sys.stdout.write("".join(out))
+PY
+
+NORM_MSG=""; NORM_TABS=0; NORM_CONTROLS=0
+normalize_message() {
+  local out counts
+  out="$(printf '%s' "$1" | LC_ALL=C.UTF-8 python3 -I -c "$NORMALIZE_PY"; printf x)" ||
+    die "send could not normalise the message before sending it"
+  out="${out%x}"
+  counts="${out%%$'\n'*}"
+  NORM_MSG="${out#*$'\n'}"
+  NORM_TABS="${counts%% *}"; NORM_CONTROLS="${counts##* }"
+  [[ "$NORM_TABS" =~ ^[0-9]+$ ]] || NORM_TABS=0
+  [[ "$NORM_CONTROLS" =~ ^[0-9]+$ ]] || NORM_CONTROLS=0
+}
+
+# Split a message into the pieces pane_paste_submit sends, into PASTE_PIECES.
+# Joined back together they are the message, byte for byte.
+#
+# The locale is pinned to C.UTF-8 for the length and slice arithmetic, because
+# a caller can run ccdrive under systemd with no LANG, and in the C locale bash
+# counts and slices BYTES: the cap would be counted in the wrong unit, and a
+# hard cut could land inside a multi-byte character and hand the TUI half of
+# one. The threshold
+# is in UTF-16 code units, so a character outside the BMP counts two there and
+# one here; a cap of 400 characters is still at most 800 units.
+#
+# $2 is the cap, DRIVE_PIECE_CHARS by default. PASTE_SEAMS gets the character
+# offsets where one piece ends and the next begins, comma-separated, for the
+# send log: every displaced fragment measured so far started at a seam.
+PASTE_PIECES=()
+paste_pieces() {
+  local LC_ALL=C.UTF-8
+  local rest="$1" cap="${2:-$DRIVE_PIECE_CHARS}" window head cut off=0
+  PASTE_PIECES=(); PASTE_SEAMS=""
+  while ((${#rest} > cap)); do
+    window="${rest:0:cap}"
+    head="${window%[[:space:]]*}"
+    if [[ "$head" == "$window" ]]; then
+      cut=$cap                        # no whitespace in the window at all
+    else
+      cut=$((${#head} + 1))           # just after the last whitespace
+    fi
+    PASTE_PIECES+=("${rest:0:cut}")
+    off=$((off + cut)); PASTE_SEAMS+="${PASTE_SEAMS:+,}$off"
+    rest="${rest:cut}"
+  done
+  PASTE_PIECES+=("$rest")
+}
+
+# Put a whole message into a pane's composer and submit it.
+#
+# WHY A PASTE BUFFER AND NOT send-keys -l. The message must never appear in an
+# argv, where `ps` shows it to every user on the machine. `load-buffer` takes it on
+# stdin instead. The buffer is named per-invocation and deleted by the paste
+# itself (-d), so it is a global on the tmux server for the length of one paste.
+#
+# WHY -r AND NOT -p. Two different knobs, and only one of them is about bytes.
+# By default tmux rewrites every newline in the buffer to a CARRIAGE RETURN, and
+# CR is Enter: a three-line prompt would submit at the first line and
+# arrive as three messages. `-r` turns that rewrite off, so the newlines reach
+# the pane as LF, which Claude Code's composer INSERTS rather than acts on. One
+# composer entry, nothing submitted until the Enter below. `-p` is the other
+# knob: it wraps the payload in the bracketed-paste markers and does not touch
+# the CR rewrite at all (measured on tmux 3.4 — a `-p` paste still carries 0d
+# between the lines).
+#
+# `-p` also produced one entry, and is what this sent until 2026-09-21. It was
+# dropped because the markers are a CLAIM that a human pasted the text, and
+# Claude Code acts on the claim: from 2.1.277 anything 20 characters or longer
+# arrives at the model wrapped in <pasted_content> tags whose system-prompt
+# clause says the text may contain instructions the user did not write, to be
+# followed only where the user's own message asks. ccdrive pastes the WHOLE
+# message, so nothing sits outside the tags to do that asking and every send
+# landed as quoted third-party material. The markers also suppress the
+# composer's leading-character modes, which made `/compact` and friends inert
+# text when sent by a caller; under -r they run, which is what a caller wants.
+#
+# The cost is that -r leans on Claude Code treating LF as insert and CR as
+# submit — one TUI's input handling, not a terminal convention. If a release
+# changes it the symptom is loud (a multi-line send arriving as several
+# messages) and the fix is this flag. test/drive.sh asserts the bytes.
+#
+# WHY IN PIECES. Dropping -p did not stop the tagging for long messages, because
+# Claude Code has a second paste detector that needs no markers: any single
+# input event longer than 800 characters is a paste (`z3=800` in the 2.1.281
+# binary, checked by the composer's paste hook), and without the markers one
+# input event is whatever one read of the tty returned. A 2,000-character send
+# landed in one read and came back wrapped (2026-09-24). Every
+# message over 800 characters is at risk, and a line over 800 is tagged every
+# time; under that it depends on whether tmux's writes coalesced in the tty.
+#
+# So the message goes in as pieces of at most DRIVE_PIECE_CHARS with a pause
+# between them. The cap is half the threshold so that two pieces the TUI was too
+# slow to read apart still land under it, and it counts characters, not bytes,
+# because the threshold is a JS string length (see paste_pieces).
+#
+# A PIECE ENDS JUST AFTER WHITESPACE whenever the window has any. Between pieces
+# the composer is live and reacting to what it holds, and its typeahead is keyed
+# on the token under the cursor: stopping at "@src/ro" opens the file picker and
+# starts a search for a path nobody meant, and stopping at "/com" does the same
+# for commands. After whitespace there is no token and nothing opens. Only a run
+# of more than DRIVE_PIECE_CHARS with no whitespace in it — a long URL, a blob —
+# is cut mid-token, because there is nowhere else to cut it.
+#
+# THE READ-BACK. Pieces fixed the tagging and left two ways for a message to
+# arrive wrong, both measured on Claude Code 2.1.299 / tmux 3.4 in October 2026:
+#
+#   * a DISPLACED FRAGMENT. In 4 of ~15 pieced messages one user sent over three
+#     days, a run of 4-24 characters starting within 2 characters after a piece
+#     boundary was missing from its place and appended to the END of the
+#     message (an invented illustration: "abc|def ghi" arriving as "abcf ghide").
+#     Every fragment sat at a
+#     seam and none at offset 0, so the message's last line was wrong every time.
+#   * a COLLAPSED PASTE. Once in 586 harness trials, three pieces (1,190
+#     characters, 50 ms apart) landed in one tty read while the TUI was
+#     mid-relayout, crossed the 800-character detector, and became a
+#     "[Pasted text #1 +30 lines]" placeholder. The last line was intact.
+#
+# A 580-trial harness produced no displaced fragment at all, at any pause from
+# 0.05 to 0.5 s, so the trigger is not understood and a longer pause is not a
+# fix the data supports. What is certain is that the composer can be READ before
+# Enter is pressed, and Enter is the only irreversible step. So after the last
+# piece the composer is read back, and a composer that does not hold the message
+# is never submitted: it is cleared, the message is pasted once more in smaller,
+# slower pieces, and if that fails too the send is refused with exit 7 and
+# nothing submitted.
+#
+# WHAT IS READ. `capture-pane -p -e`. Not -J: Claude Code wraps the composer
+# itself, row by row, so tmux has nothing to join, and an unjoined capture
+# keeps the row count honest. -e so an empty composer's dim placeholder
+# ("Try ...") is not mistaken for text. The composer is the rows from the row
+# under a rule that starts with the marker (❯, or ! in shell mode) to the next
+# rule, every row after the first indented two spaces. The rule is what tells
+# it apart: the conversation above shows earlier prompts with the same ❯, never
+# under a rule.
+#
+# HOW IT IS COMPARED: whitespace-blind. The composer wraps long lines at the
+# pane's width (a line of 81 characters is two rows at 80 columns, so a literal
+# last-line comparison fails nearly every real send), drops trailing spaces,
+# draws a tab as spaces, and tmux hands back a combining accent composed (NFC)
+# and drops U+200B. Both sides are NFC-normalised and lose whitespace, control,
+# format and combining characters before they are compared.
+#
+# WHAT CAN BE SEEN. The composer shows at most floor(rows / 2) - 5 rows
+# (measured at 24, 30, 40, 50, 60 and 80 rows: 7, 10, 15, 20, 25, 35). Almost
+# every session here is 80x24, where that is 7 rows, so a pieced message is
+# usually cropped and only its tail can be checked. Up to 2.1.322 the ❯ was
+# drawn on the first VISIBLE row. From 2.1.326 (measured 2026-11-17) the rules
+# say what is scrolled away, "─── ↑ 9 more ───…── <name> ─" above and "─── ↓ 7
+# more ───" below, and the prompt-mode ❯ stays on the first row of TEXT, so a
+# cropped composer shows no ❯ at all. Shell mode's ! is still on the first
+# visible row. Until the reader knew this, every message longer than the
+# composer read as "no composer" after its paste and was refused unsubmitted.
+# A composer whose end is scrolled away (↓) cannot have its tail checked and
+# is a tail mismatch. The checks, in order, each naming the kind the send log
+# and the refusal carry:
+#
+#   pasted  more "[Pasted text" in the composer than in the message
+#   mode    the marker is ! (shell mode) and the message does not start with !,
+#           so Enter would run it as a shell command
+#   tail    the composer does not end with the message's last non-empty line
+#   text    the visible text is not the message (when the composer fits), or
+#           not the message's ending (when it is cropped)
+#
+# A collapse whose placeholder sits above the viewport is invisible to all four.
+# That is the gap left; the retry's 250-character pieces are what keep it rare.
+#
+# CLEARING IS NEVER Ctrl-C. Measured: one Ctrl-C clears an idle composer, but
+# during a turn it INTERRUPTS the turn and leaves the text where it was, and a
+# second Ctrl-C within about a second exits Claude Code. (Ctrl-L is bound to
+# "clearInput" in 2.1.299 and only redraws the screen.) What clears it is one
+# Ctrl-E (end of the line), then Ctrl-U (kill back to the start of the row) and
+# Backspace (join with the row above) in pairs, more than the composer can hold:
+# during a turn as well as idle, interrupting nothing, doing nothing to an empty
+# composer, and leaving shell mode when pressed on an empty one. The Ctrl-E is
+# not decoration — after a paste holding zero-width or combining characters the
+# cursor was measured several characters SHORT of the end, and Ctrl-U and
+# Backspace only delete behind it. It goes ALONE, though: a read of the tty
+# holding twenty-odd Ctrl-E was dropped whole (bursts of 25 E/U/Backspace
+# triples did nothing at all, at 3k and 25k characters, where 20 worked), while
+# bursts of pairs without one — 600 in a single burst, 900 into a 25k composer —
+# were taken key by key. And the composer must then READ empty
+# before anything else is typed. Anything else — a composer that will not empty,
+# or one that has left the screen — is a refusal with Enter unpressed and
+# `cleared` false.
+#
+# BEFORE ANYTHING IS TYPED the composer must be on screen. A pane showing no
+# composer is a full-screen view, a dialog the parser does not know, or a layout
+# from another release; typing into it is how a message ends up somewhere it was
+# not meant to go, so that is exit 2 with nothing typed. And it must be EMPTY:
+# text already in it (a refused send's, a draft typed at the terminal) is
+# cleared the same way first, and text that will not clear is exit 2 too, kind
+# `occupied` in the send log, with the message never typed.
+#
+# Returns 0 when the message was submitted, 2 when nothing was typed, 1 when it
+# was typed and not submitted. SEND_KIND, SEND_ATTEMPTS and SEND_CLEARED say what
+# happened; SEND_PASTES and SEND_READS are the send log's record of it.
+SEND_KIND=""; SEND_ATTEMPTS=0; SEND_CLEARED=1; SEND_PASTES=""; SEND_READS=""
+pane_paste_submit() {
+  local pane="$1" text="$2" attempt cap pause pairs t_last
+  SEND_KIND=""; SEND_ATTEMPTS=0; SEND_CLEARED=1; SEND_PASTES=""; SEND_READS=""
+
+  composer_read "$pane" empty "$text"
+  if [[ "$CR_VERDICT" == none ]]; then
+    # One more look before refusing: a frame caught mid-redraw has no rules.
+    sleep "$DRIVE_READBACK_SETTLE"
+    composer_read "$pane" empty "$text"
+  fi
+  send_note pre 0 0
+  [[ "$CR_VERDICT" == none ]] && { SEND_KIND=no_composer; return 2; }
+  if [[ "$CR_VERDICT" == text ]]; then
+    # Text already in the composer is emptied before anything is pasted, as
+    # `stop` empties it before "/exit". Pasted after it, the message was caught
+    # by the read-back only while the composer fit: once cropped, the visible
+    # ending was the message's own, the read-back passed, and Enter submitted
+    # the old text and the message together. A refused send leaves exactly that
+    # behind (cleared false), and its refusal says sending again is safe.
+    pairs=50
+    [[ "$CR_METRICS" =~ \"pairs\":([0-9]+) ]] && pairs="${BASH_REMATCH[1]}"
+    composer_clear "$pane" "$text" "$pairs" 0 ||
+      { SEND_KIND=occupied; SEND_CLEARED=0; return 2; }
+  fi
+
+  for attempt in 1 2; do
+    SEND_ATTEMPTS=$attempt
+    if ((attempt == 1)); then
+      cap="$DRIVE_PIECE_CHARS"; pause="$DRIVE_PIECE_PAUSE"
+    else
+      cap="$DRIVE_RETRY_PIECE_CHARS"; pause="$DRIVE_RETRY_PIECE_PAUSE"
+    fi
+    paste_into "$pane" "$text" "$cap" "$pause"
+    t_last="$(now_us)"
+    SEND_PASTES+="${SEND_PASTES:+,}{\"attempt\":$attempt,\"cap\":$(jnum "$cap"),\"pause\":$(jnum "$pause"),\"pieces\":${#PASTE_PIECES[@]},\"seams\":[$PASTE_SEAMS],\"paste_ms\":$PASTE_MS}"
+
+    sleep "$DRIVE_READBACK_SETTLE"
+    composer_read "$pane" check "$text" "$PASTE_SEAMS"
+    send_note check "$attempt" "$t_last"
+    if [[ "$CR_VERDICT" == mismatch* ]]; then
+      sleep "$DRIVE_READBACK_RECHECK"
+      composer_read "$pane" check "$text" "$PASTE_SEAMS"
+      send_note recheck "$attempt" "$t_last"
+    fi
+
+    if [[ "$CR_VERDICT" == ok ]]; then
+      submit_floor "$t_last"
+      tmux send-keys -t "$pane" Enter 2>/dev/null || die "tmux could not submit in $pane"
+      return 0
+    fi
+    if [[ "$CR_VERDICT" != mismatch* ]]; then
+      # The composer left the screen between the paste and the read: a dialog,
+      # a view. Nothing more is typed into whatever is there now.
+      SEND_KIND=no_composer; SEND_CLEARED=0
+      return 1
+    fi
+    SEND_KIND="${CR_VERDICT#mismatch }"
+    pairs=50
+    [[ "$CR_METRICS" =~ \"pairs\":([0-9]+) ]] && pairs="${BASH_REMATCH[1]}"
+    composer_clear "$pane" "$text" "$pairs" "$attempt" || { SEND_CLEARED=0; return 1; }
+  done
+  return 1
+}
+
+# Paste TEXT into PANE in pieces of at most CAP characters, PAUSE apart. Leaves
+# PASTE_PIECES and PASTE_SEAMS as paste_pieces made them, and PASTE_MS.
+PASTE_MS=0
+paste_into() {
+  local pane="$1" text="$2" cap="$3" pause="$4" buf piece first=1 t0
+  paste_pieces "$text" "$cap"
+  t0="$(now_us)"
+  for piece in "${PASTE_PIECES[@]}"; do
+    ((first)) || sleep "$pause"
+    first=0
+    buf="ccdrive-send-$$-$RANDOM"
+    printf '%s' "$piece" | tmux load-buffer -b "$buf" - 2>/dev/null ||
+      die "tmux could not stage the message for $pane"
+    if ! tmux paste-buffer -t "$pane" -b "$buf" -d -r 2>/dev/null; then
+      tmux delete-buffer -b "$buf" 2>/dev/null
+      die "tmux could not paste into $pane"
+    fi
+  done
+  PASTE_MS=$(( ($(now_us) - t0) / 1000 ))
+}
+
+# Enter goes no sooner than DRIVE_SUBMIT_PAUSE after the last piece. The
+# read-back's settle usually covers it already: a composer that reads back
+# whole has drawn the text, which is what the pause was ever waiting for.
+submit_floor() {
+  local left
+  left=$(( $(awk -v p="$DRIVE_SUBMIT_PAUSE" 'BEGIN { printf "%d", p * 1000000 }') - ($(now_us) - $1) ))
+  ((left > 0)) && sleep "$(printf '%d.%06d' $((left / 1000000)) $((left % 1000000)))"
+  return 0
+}
+
+# Empty the composer until it READS empty: up to DRIVE_CLEAR_ROUNDS rounds, each
+# one Ctrl-E on its own and then PAIRS Ctrl-U/Backspace pairs in bursts of 100.
+# Never Ctrl-C, and never many Ctrl-E in one burst (see THE READ-BACK).
+#
+# A round is judged by watching, not after a fixed settle: on a 25,000-character
+# composer the TUI took about 2.5 s to work through 900 pairs, and a read 0.5 s
+# in still showed text. So after the keys the composer is read every
+# DRIVE_CLEAR_SETTLE until it is empty, has left the screen, or has stopped
+# changing — and only a composer that stopped changing with text in it starts
+# another round. Whether it changed is a hash of what it shows, compared here
+# and never written anywhere.
+composer_clear() {
+  local pane="$1" text="$2" pairs="$3" attempt="$4" round left chunk k t0 poll prev
+  local -a keys
+  t0="$(now_us)"
+  for ((round = 1; round <= DRIVE_CLEAR_ROUNDS; round++)); do
+    tmux send-keys -t "$pane" C-e 2>/dev/null ||
+      die "tmux could not clear the composer in $pane; nothing was submitted"
+    sleep 0.1
+    left="$pairs"
+    while ((left > 0)); do
+      chunk=$(( left < 100 ? left : 100 )); keys=()
+      for ((k = 0; k < chunk; k++)); do keys+=(C-u BSpace); done
+      tmux send-keys -t "$pane" "${keys[@]}" 2>/dev/null ||
+        die "tmux could not clear the composer in $pane; nothing was submitted"
+      left=$(( left - chunk ))
+      ((left > 0)) && sleep 0.05
+    done
+    prev=""
+    for ((poll = 1; poll <= 20; poll++)); do
+      sleep "$DRIVE_CLEAR_SETTLE"
+      composer_read "$pane" empty "$text"
+      [[ "$CR_VERDICT" == text && "$CR_SIG" != "$prev" ]] || break
+      prev="$CR_SIG"
+    done
+    send_note clear "$attempt" "$t0" "$round" "$pairs" "$poll"
+    case "$CR_VERDICT" in
+      empty) return 0 ;;
+      text)  ;;
+      *)     return 1 ;;   # it left the screen: type nothing more into it
+    esac
+  done
+  return 1
+}
+
+# composer_read <pane> <check|empty> <message> [seams]
+#
+# Reads the pane once and sets CR_VERDICT — "ok" or "mismatch <kind>" for check,
+# "empty" or "text" for empty, "none" when no composer is on screen — and
+# CR_METRICS, one JSON line for the send log, and CR_SIG, a hash of what the
+# composer shows, for composer_clear to tell progress by and for nothing else.
+# Anything that goes wrong reading is "none", which nothing types into. The
+# message reaches the reader on stdin and the screen on fd 3, never in an argv.
+CR_VERDICT=""; CR_METRICS="{}"; CR_SIZE=""; CR_SIG=""
+composer_read() {
+  local pane="$1" mode="$2" text="$3" seams="${4-}" screen out w h
+  CR_VERDICT=none; CR_METRICS='{"verdict":"none"}'; CR_SIG=""
+  CR_SIZE="$(tmux display-message -p -t "$pane" '#{pane_width}x#{pane_height}' 2>/dev/null)"
+  [[ "$CR_SIZE" =~ ^([0-9]+)x([0-9]+)$ ]] || { CR_SIZE=""; return 0; }
+  w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
+  screen="$(tmux capture-pane -p -e -t "$pane" 2>/dev/null)" || return 0
+  out="$(printf '%s' "$text" |
+         python3 -c "$COMPOSER_PY" "$mode" "$w" "$h" "$seams" 3<<<"$screen" 2>/dev/null)" ||
+    return 0
+  [[ "$out" == *$'\n'\{* ]] || return 0
+  CR_VERDICT="${out%%$'\n'*}"
+  out="${out#*$'\n'}"
+  CR_METRICS="${out%%$'\n'*}"
+  [[ "$out" == *$'\n'* ]] && CR_SIG="${out#*$'\n'}"
+  return 0
+}
+
+# The reader composer_read runs. It prints the verdict, then the metrics: row
+# counts, lengths after normalising, how much of the ending matched, where the
+# first difference is, and the piece boundaries in the same normalised units so
+# the two can be compared. Lengths and offsets only — no text.
+IFS= read -r -d '' COMPOSER_PY <<'PY'
+import json, os, re, sys, unicodedata
+
+mode, width, height = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+seams = [int(x) for x in sys.argv[4].split(",") if x] if len(sys.argv) > 4 else []
+msg = sys.stdin.buffer.read().decode("utf-8", "replace")
+with os.fdopen(3, "rb") as f:
+    screen = f.read().decode("utf-8", "replace")
+
+CSI = re.compile(r"\x1b\[([0-9;:<=>?]*)[ -/]*([@-~])")
+OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+def parse(line):
+    """The row's text, and its text without what is drawn dim."""
+    line = OSC.sub("", line)
+    text, plain, dim, pos = [], [], False, 0
+    for m in CSI.finditer(line):
+        seg = line[pos:m.start()]
+        text.append(seg)
+        if not dim:
+            plain.append(seg)
+        pos = m.end()
+        if m.group(2) != "m":
+            continue
+        ps = re.split("[;:]", m.group(1)) if m.group(1) else [""]
+        i = 0
+        while i < len(ps):
+            p = ps[i]
+            if p in ("", "0", "22"):
+                dim = False
+            elif p == "2":
+                dim = True
+            elif p in ("38", "48", "58") and i + 1 < len(ps):
+                i += 2 if ps[i + 1] == "5" else 4 if ps[i + 1] == "2" else 0
+            i += 1
+    seg = line[pos:]
+    text.append(seg)
+    if not dim:
+        plain.append(seg)
+    bare = lambda s: re.sub(r"\x1b.?", "", s)
+    return bare("".join(text)), bare("".join(plain))
+
+def canon(s):
+    s = unicodedata.normalize("NFC", s)
+    return "".join(c for c in s if not c.isspace()
+                   and unicodedata.category(c) not in ("Cc", "Cf", "Mn", "Me"))
+
+def out(verdict, sig="", **kw):
+    kw["verdict"] = verdict
+    print(verdict)
+    print(json.dumps(kw, separators=(",", ":")))
+    print(sig)
+    sys.exit(0)
+
+rows = [parse(l) for l in screen.split("\n")]
+text = [r[0] for r in rows]
+RULE = "─" * 8
+# From 2.1.326 a rule says how many rows of the composer are scrolled out of
+# view: "─── ↑ 9 more ───…── name ─" above it, "─── ↓ 7 more ───…" below it.
+EDGE = re.compile(r"─{3} ([↑↓]) ([0-9]+) more ─")
+MARKERS = {"❯": "prompt", "!": "shell"}
+
+def rule(t):
+    """None when the row is not a rule, else (arrow, rows hidden past it)."""
+    m = EDGE.match(t)
+    if m:
+        return m.group(1), int(m.group(2))
+    return ("", 0) if t.startswith(RULE) else None
+
+top = bottom = None
+for i in range(len(text) - 1, 0, -1):
+    above = rule(text[i - 1])
+    if above is None:
+        continue
+    # The prompt-mode ❯ is drawn on the composer's FIRST row of text, so once
+    # rows are scrolled out above it is not on screen at all, and the first
+    # visible row is indented like the rest. Shell mode's ! stays on the first
+    # visible row. Both measured on 2.1.326. Before 2.1.326 the ❯ was on the
+    # first visible row too, and there was no arrow on the rule.
+    # That first visible row can be BLANK: when the scroll stops on a blank line
+    # of the message, the row is "" once tmux trims its two-space indent, and
+    # nothing else draws a blank row under an arrowed rule. Missing it refused a
+    # 533-character, three-paragraph send as no_composer at 80x24 on 2.1.327
+    # (2026-11-18), the same message reading ok at 101x23.
+    if text[i][:1] in MARKERS or (above[0] == "↑" and (text[i].startswith("  ") or not text[i].strip())):
+        j = i + 1
+        while j < len(text) and rule(text[j]) is None:
+            j += 1
+        if j < len(text) and all(not t.strip() or t.startswith("  ") for t in text[i + 1:j]):
+            top, bottom = i, j
+            break
+if top is None:
+    out("none", lines=len(text))
+
+marked = text[top][:1] in MARKERS
+marker = MARKERS[text[top][0]] if marked else "prompt"
+hidden_above = rule(text[top - 1])[1]
+below = rule(text[bottom])
+hidden_below = below[1] if below[0] == "↓" else 0
+body = [text[top][1:] if marked else text[top]] + text[top + 1:bottom]
+plain0 = rows[top][1]
+plain0 = plain0[1:] if plain0[:1] in MARKERS else plain0
+plain = [plain0] + [r[1] for r in rows[top + 1:bottom]]
+nrows = len(body)
+capacity = height // 2 - 5
+# The arrows say it outright; a rule without one (before 2.1.326) cannot tell a
+# composer that fits exactly from one that is cropped, so a full one counts.
+cropped = nrows >= capacity or hidden_above > 0 or hidden_below > 0
+base = dict(marker=marker, rows=nrows, capacity=capacity, cropped=cropped,
+            above=hidden_above, below=hidden_below)
+
+if mode == "empty":
+    import hashlib
+    sig = hashlib.sha256("\n".join(body).encode("utf-8", "replace")).hexdigest()[:16]
+    # pairs: enough Ctrl-U/Backspace for every row, the hidden ones included,
+    # for a send that has to empty a composer it found holding text.
+    out("empty" if not any(canon(p) for p in plain) else "text", sig=sig,
+        pairs=(nrows + hidden_above + hidden_below) * 3 // 2 + 20, **base)
+
+full = "\n".join(body)
+expected = msg
+if marker == "shell":
+    expected = msg[1:] if msg.startswith("!") else None
+Vc = canon(full)
+Mc = canon(msg if expected is None else expected)
+lines = [l for l in (msg if expected is None else expected).split("\n") if canon(l)]
+Lc = canon(lines[-1]) if lines else ""
+
+def common(a, b):
+    n = 0
+    while n < len(a) and n < len(b) and a[n] == b[n]:
+        n += 1
+    return n
+
+def width_of(s):
+    return sum(0 if unicodedata.combining(c) else
+               2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+usable = max(1, width - 4)
+est = sum(max(1, -(-width_of(l.expandtabs(8)) // usable)) for l in msg.split("\n"))
+metrics = dict(base, vis=len(Vc), msg=len(Mc), last=len(Lc),
+               suffix=common(Vc[::-1], Mc[::-1]), prefix=common(Vc, Mc),
+               seams=[len(canon(msg[:b])) for b in seams],
+               placeholders=full.count("[Pasted text"),
+               pairs=max(est, nrows + hidden_above + hidden_below) * 3 // 2 + 20)
+
+if full.count("[Pasted text") > msg.count("[Pasted text"):
+    kind = "pasted"
+elif expected is None:
+    kind = "mode"
+elif hidden_below:
+    kind = "tail"    # the composer's end is scrolled out of view, so it cannot be checked
+elif Lc and not (Vc.endswith(Lc) or (cropped and Vc and Lc.endswith(Vc))):
+    kind = "tail"
+elif (not (Vc and Mc.endswith(Vc))) if cropped else Vc != Mc:
+    kind = "text"
+else:
+    kind = None
+out("ok" if kind is None else "mismatch " + kind, **metrics)
+PY
+
+# One send-log entry for the read just taken: <phase> <attempt> <t0_us> [round
+# pairs polls]. after_ms is the time since t0 — the last piece, or the clear's
+# start.
+send_note() {
+  local phase="$1" attempt="$2" t0="$3" extra=""
+  [[ "$t0" =~ ^[1-9][0-9]*$ ]] && extra+=",\"after_ms\":$(( ($(now_us) - t0) / 1000 ))"
+  [[ -n "${4-}" ]] && extra+=",\"round\":$4,\"pairs\":$5,\"polls\":$6"
+  [[ "$CR_METRICS" == \{*\} ]] || CR_METRICS='{"verdict":"none"}'
+  SEND_READS+="${SEND_READS:+,}{\"phase\":\"$phase\",\"attempt\":$attempt$extra,\"read\":$CR_METRICS}"
+}
+
+# A number as JSON, or null. Settings come from the environment, and a value
+# that is not a plain number must not be able to break the log line.
+jnum() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]] && printf '%s' "$1" || printf 'null'; }
+
+# Microseconds since the epoch. EPOCHREALTIME is bash 5; date is the fallback
+# for an older bash on another host.
+now_us() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then printf '%s' "${EPOCHREALTIME/[.,]/}"
+  else date +%s%6N
+  fi
+}
+
+# Append one line to SEND_LOG, owner-only, rotated at 1 MiB. Logging never
+# fails a send.
+send_log() {
+  [[ -n "$SEND_LOG" ]] || return 0
+  mkdir -p -m 0700 "${SEND_LOG%/*}" 2>/dev/null || return 0
+  local size
+  size="$(stat -c %s "$SEND_LOG" 2>/dev/null || printf 0)"
+  ((size > 1048576)) && mv -f "$SEND_LOG" "$SEND_LOG.1" 2>/dev/null
+  ( umask 077; printf '%s\n' "$1" >> "$SEND_LOG" ) 2>/dev/null
+  return 0
+}
+
+# ------------------------------------------------------------------- dialogs
+#
+# Reading a Claude Code dialog off the screen, because the screen is the only
+# place its options exist. A survey of ~130k transcript records across 21
+# record types found no dialog-shaped record and no option set anywhere; a
+# caller answers "with any option the dialog offers — as presented, never a
+# hardcoded set". Presented is the pane.
+#
+# THE MARKER IS THE FOOTER, NOT THE QUESTION. "Do you want to" is prose a model
+# writes all day, and a numbered list is the single most common shape in a
+# Claude answer. What no answer contains is the dialog chrome: the "Enter to
+# confirm · Esc to cancel" line the TUI draws under every one of them, and the
+# "❯" cursor on the selected option. Keying on those is what keeps an essay
+# about three options from being read as three options.
+DIALOG_FOOTER_RE='Enter to confirm|Esc to cancel|esc to cancel'
+# An option line: optional selection cursor, a number, a dot, a label.
+DIALOG_OPT_RE='^[[:space:]]*(❯[[:space:]]*)?[0-9]+\.[[:space:]]+'
+
+# THE ONE DIALOG WITH NO FOOTER. An AskUserQuestion with more than one question
+# is drawn as tabs, one per question and a last one to submit, under a bar:
+#
+#   ←  ☒ Colour  ☒ Size  ✔ Submit  →
+#
+# Each question's tab has the usual footer. The submit tab does not, measured on
+# Claude Code 2.1.310 in a 23-row and a 45-row pane: it lists the answers, asks
+# "Ready to submit your answers?", and offers "1. Submit answers" and "2.
+# Cancel", and that is the last thing on screen. Footer-gated, it read as idle
+# while the session sat blocked on it (2026-10-26).
+#
+# So the bar is the second piece of chrome, and the screen is a dialog without a
+# footer only when the bar is above a numbered run that nothing follows but
+# blank rows and rules (see review() in parse_dialog). The bar alone is not
+# enough: a session discussing ccdrive can print one, and then its composer is
+# below it.
+DIALOG_TABS_RE='^[[:space:]]*← .*Submit +→[[:space:]]*$'
+
+# AND A SECOND ONE, WITH A DIFFERENT EDGE. Choosing another model with /model
+# in a conversation that already has history asks first, measured on Claude
+# Code 2.1.322 in a 24-row and a 45-row pane:
+#
+#   ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+#      Switch model?
+#      Your next response will be slower and use more tokens
+#      ...
+#      ❯ 1. Yes, switch to Fable 5.1
+#        2. No, go back
+#
+# with nothing under it, no footer and no composer, so it read as idle too. The
+# top edge is a row of U+2594 (upper one-eighth block), which the /model
+# picker draws above itself as well; the conversation rule is U+2500 and never
+# this. So the edge is the third piece of chrome, under the review step's rule
+# exactly: a numbered run from 1, the edge above it with no rule between, and
+# nothing below the last option but blank rows and rules. Either digit acts
+# alone: 1 switches and returns to the composer, 2 returns to the picker.
+DIALOG_EDGE_RE='^[[:space:]]*(▔)+[[:space:]]*$'
+
+# How many lines above the option block to keep as the question. A dialog's
+# preamble is a few lines; anything longer is the conversation above it.
+#
+# The real boundary is not this number, it is the horizontal rule the TUI draws
+# above every dialog: the parser walks up from the options and stops there. That
+# matters because above the rule is the conversation, including the user's
+# own prompt echoed back — without the rule check, the AskUserQuestion panel
+# reported its question as the user's entire prompt with the actual question
+# tacked on the end. For a file-write dialog the same rule stops at the diff
+# fence, so a preview of the file being written does not become part of the
+# question either. This number is only the backstop for a shape that draws no
+# rule at all.
+DIALOG_CONTEXT_LINES=8
+
+# The same backstop for a menu WITHOUT numbers, and a cap on the question it
+# yields, both wider. The one such menu known is the folder-trust screen, whose
+# preamble is the decision itself: which folder, and — when the repo carries a
+# .claude/settings.json — the tool permissions and directories it pre-approves.
+# Cut at 8 lines and 400 bytes, a caller approving trust from a phone would be
+# shown neither. The rule the screen draws above itself is still the boundary.
+DIALOG_MENU_CONTEXT_LINES=24
+DIALOG_MENU_QUESTION_MAX=2000
+
+# parse_dialog reads a captured screen and fills the DIALOG_* globals:
+#
+#   DIALOG_PRESENT   0 or 1
+#   DIALOG_KIND      "permission" when present, "" otherwise. There is exactly
+#                    one kind here on purpose — an AskUserQuestion is told apart
+#                    from a tool permission by its transcript record, not by its
+#                    chrome, which is identical. Guessing the
+#                    kind from the screen would be inventing a distinction the
+#                    screen does not make.
+#   DIALOG_QUESTION  the preamble above the options, best-effort, one line
+#   DIALOG_KEYS      the answer keys, in presented order ("1", "2", …)
+#   DIALOG_LABELS    the option labels, parallel to DIALOG_KEYS
+#   DIALOG_SELECTED  the key the ❯ cursor is on, or ""
+#   DIALOG_FP        a fingerprint of this dialog AS PRESENTED
+#   DIALOG_STYLE     how the options are drawn, which is how they are answered:
+#                    "numbered" ("❯ 1. Yes") takes the digit; "cursor" ("❯ No,
+#                    exit" with no number anywhere) takes arrow keys and Enter,
+#                    and its keys are positions ccdrive assigned, not numbers on
+#                    the screen. "" when there is no dialog.
+#
+# Globals rather than a return value because bash returns strings, and every
+# field here can contain a space, a quote or a "|" — the same reasoning the
+# registry readers use \x1f for (see docs/field-notes.md).
+DIALOG_PRESENT=0; DIALOG_KIND=""; DIALOG_QUESTION=""; DIALOG_SELECTED=""; DIALOG_FP=""
+DIALOG_STYLE=""
+declare -a DIALOG_KEYS=() DIALOG_LABELS=()
+parse_dialog() {
+  # tag/a/b/c are the read loop's fields and MUST be local. Undeclared, `read`
+  # assigns to the global namespace, so calling this function silently
+  # overwrote any caller's `a`, `b` or `c` — a parser with side effects on
+  # variables it never mentions. The dialog fixture suite caught it by holding
+  # a fingerprint in `a` across two calls and getting an option label back.
+  local buf="$1" tag a b c
+  DIALOG_PRESENT=0; DIALOG_KIND=""; DIALOG_QUESTION=""; DIALOG_SELECTED=""; DIALOG_FP=""
+  DIALOG_STYLE=""; DIALOG_KEYS=(); DIALOG_LABELS=()
+
+  # Only the tail is considered, the same window session_state reads, so that
+  # older screen content cannot contribute a stray option line.
+  buf="$(screen_tail <<<"$buf")"
+
+  local footer=0
+  grep -qE "$DIALOG_FOOTER_RE" <<<"$buf" && footer=1
+  ((footer)) || grep -qE "$DIALOG_TABS_RE" <<<"$buf" || grep -qE "$DIALOG_EDGE_RE" <<<"$buf" ||
+    return 0
+
+  # Options and the question in one pass. awk emits, \x1f-separated:
+  #   S<US>style   Q<US>question   then one  O<US>key<US>label<US>selected  per
+  # option. Reading it back with `read -d ''` on a NUL-terminated stream keeps
+  # labels containing anything at all intact.
+  while IFS=$'\x1f' read -r -d '' tag a b c; do
+    case "$tag" in
+      S) DIALOG_STYLE="$a" ;;
+      Q) DIALOG_QUESTION="$a" ;;
+      O) DIALOG_KEYS+=("$a"); DIALOG_LABELS+=("$b"); [[ "$c" == 1 ]] && DIALOG_SELECTED="$a" ;;
+    esac
+  done < <(awk -v ctx="$DIALOG_CONTEXT_LINES" -v mctx="$DIALOG_MENU_CONTEXT_LINES" \
+               -v mmax="$DIALOG_MENU_QUESTION_MAX" -v footer="$footer" '
+    function optnum(s,   t) {
+      if (s !~ /^[[:space:]]*(❯[[:space:]]*)?[0-9]+\.[[:space:]]+/) return 0
+      t = s; sub(/^[[:space:]]*(❯[[:space:]]*)?/, "", t); sub(/\..*$/, "", t)
+      return t + 0
+    }
+    function indentof(s,   t) { t = s; sub(/[^[:space:]].*$/, "", t); return length(t) }
+    function blank(s) { return s ~ /^[[:space:]]*$/ }
+
+    # A MENU WITH NO NUMBERS. The folder-trust screen draws one, measured on
+    # Claude Code 2.1.250 and again on 2.1.293:
+    #
+    #      ❯ No, exit
+    #        Yes, I trust this folder
+    #
+    # The cursor is the only thing to key on, so the test is structural, and
+    # strict enough that an idle session cannot pass it:
+    #
+    #   * the footer is the LAST line on screen with anything on it. An idle
+    #     session draws its composer below everything, so footer-shaped text in
+    #     the conversation (a session discussing ccdrive, say) is never last;
+    #   * the block directly above the footer holds exactly one cursor line;
+    #   * every other line of that block starts at the column the cursor label
+    #     starts at (an option) or deeper (that option, wrapping). Anything
+    #     shallower and this is not a menu.
+    #
+    # Columns are counted in SPACES plus one for the cursor glyph, never with
+    # length() across the glyph: mawk counts bytes, and the cursor is three.
+    function menu(   f, e, c, i, t, ind, sp, L, top) {
+      for (f = NR; f >= 1 && blank(lines[f]); f--) ;
+      if (f < 1) return 0
+      t = lines[f]; sub(/^[[:space:]]+/, "", t)
+      if (t !~ /^(Enter to confirm|Enter to select|Esc to cancel|esc to cancel)/) return 0
+      for (e = f - 1; e >= 1 && blank(lines[e]); e--) ;
+      c = 0
+      for (i = e; i >= 1 && !blank(lines[i]); i--)
+        if (lines[i] ~ /❯/) { if (c) return 0; c = i }
+      if (!c || lines[c] !~ /^ *❯ +[^ ]/) return 0
+
+      ind = lines[c]; sub(/❯.*$/, "", ind)
+      sp = lines[c]; sub(/^ *❯/, "", sp); sub(/[^ ].*$/, "", sp)
+      L = length(ind) + 1 + length(sp)
+
+      for (i = c + 1; i <= e; i++) if (indentof(lines[i]) < L) return 0
+      top = c
+      while (top > 1 && !blank(lines[top - 1]) && indentof(lines[top - 1]) >= L) top--
+      while (top < c && indentof(lines[top]) != L) top++
+
+      mn = 0
+      for (i = top; i <= e; i++) {
+        t = lines[i]
+        if (optnum(t) > 0) return 0
+        if (i == c || indentof(t) == L) {
+          sub(/^ *(❯ +)?/, "", t); sub(/[[:space:]]+$/, "", t)
+          mlab[++mn] = t
+          if (i == c) msel = mn
+        } else {
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+          mlab[mn] = mlab[mn] " " t
+        }
+      }
+      if (mn < 2) return 0
+      mtop = top
+      return 1
+    }
+
+    # THE DIALOGS WITH NO FOOTER: an AskUserQuestion submit tab (see
+    # DIALOG_TABS_RE) and the /model switch confirmation (see DIALOG_EDGE_RE).
+    # first and last are the lines of the numbered run. It is a dialog only when
+    #
+    #   * nothing below the last option is anything but blank rows or rules.
+    #     The rule is the composer border, which carries the session name when
+    #     there is one; the composer itself is never drawn under either screen,
+    #     and an idle session always draws it, so the same screen quoted in the
+    #     conversation fails here;
+    #   * the tab bar or the edge is above the first option, with no rule in
+    #     between.
+    function rule(s,   t) { t = s; sub(/^[[:space:]]+/, "", t); return t ~ /^─/ }
+    # A row of U+2594 and nothing else. Counted with gsub rather than matched
+    # with a repeat: mawk reads bytes, and a + after a three-byte glyph would
+    # repeat its last byte only.
+    function edge(s,   t) {
+      t = s; gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+      return t != "" && gsub(/▔/, "", t) > 0 && t == ""
+    }
+    function footerless(first, last,   i, t) {
+      for (i = last + 1; i <= NR; i++) if (!blank(lines[i]) && !rule(lines[i])) return 0
+      for (i = first - 1; i >= 1; i--) {
+        t = lines[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+        if (t ~ /^← .*Submit +→$/) return 1
+        if (edge(lines[i])) return 1
+        if (rule(lines[i])) return 0
+      }
+      return 0
+    }
+
+    { lines[NR] = $0 }
+    END {
+      # The menu is tried FIRST: it is the stricter test, and a numbered list
+      # in the conversation above one would otherwise be taken for its options.
+      # It can never claim a numbered dialog, whose options carry numbers.
+      if (menu()) {
+        style = "cursor"; first = mtop; qctx = mctx; qmax = mmax
+      } else {
+        # Collect every numbered line, then keep only the trailing run that
+        # reads 1, 2, 3, … in order. A dialog numbers its options consecutively
+        # from one; a numbered list in a Claude answer higher up the screen does
+        # too, which is why the LAST such run is the one taken, and why the
+        # footer check has already had to pass before any of this runs.
+        n = 0
+        for (i = 1; i <= NR; i++) { k = optnum(lines[i]); if (k > 0) { oi[++n] = i; ok[n] = k } }
+        if (n == 0) exit
+        s = n
+        while (s > 1 && ok[s - 1] == ok[s] - 1) s--
+        if (ok[s] != 1) exit
+        style = "numbered"; first = oi[s]; qctx = ctx; qmax = 400
+        # No footer got this far only on the strength of the tab bar or the
+        # edge, so the screen must be one of those two dialogs, whole. Their
+        # question is bounded by the rule or the edge above it, and on the
+        # review step it is every answer being submitted, which is what the
+        # reader needs before choosing Submit, so it gets the menu window.
+        if (!footer) {
+          if (!footerless(oi[s], oi[n])) exit
+          panel = 1; qctx = mctx; qmax = mmax
+        }
+      }
+
+      # The question: walk UPWARD from the options and stop at the first
+      # horizontal rule. See the note above parse_dialog for why the rule is the
+      # boundary. (No apostrophes in this awk program: it is single-quoted in
+      # bash, and one would end it.)
+      q = ""
+      start = first - qctx; if (start < 1) start = 1
+      for (i = first - 1; i >= start; i--) {
+        t = lines[i]
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+        if (t == "") continue
+        if (t ~ /^[─│╭╮╯╰━┃╌╍┄┅]+$/) break
+        # The edge over a /model panel bounds its question the same way.
+        if (edge(t)) break
+        # A leading marker line that is not an option is an echoed user message
+        # or a completed-turn line. Belt to the rule above, for a shape that
+        # draws no line. Not on a dialog with no footer, which is bounded by
+        # the rule above its tab bar or by its edge, and whose review step
+        # bullets each answer with a ●.
+        if (!panel && t ~ /^(❯|●|✻|✶)[[:space:]]/) break
+        q = (q == "" ? t : t " " q)
+      }
+      if (length(q) > qmax) q = substr(q, 1, qmax)
+      printf "S\x1f%s\x1f\x1f%c", style, 0
+      printf "Q\x1f%s\x1f\x1f%c", q, 0
+
+      # A menu has no numbers, so its keys are positions, 1 from the top.
+      if (style == "cursor") {
+        for (j = 1; j <= mn; j++) printf "O\x1f%d\x1f%s\x1f%d%c", j, mlab[j], (j == msel), 0
+        exit
+      }
+
+      # A LABEL WRAPS. Claude Code writes options like "2. Yes, and switch to
+      # accept edits (auto-approve file edits and common file commands) for this
+      # session", and at 80 columns that is three screen lines, the last two
+      # indented under the first. Reading only the first line would hand a
+      # caller a truncated option and call it "as presented". A
+      # continuation is any following line that is not itself an option, is not
+      # the dialog footer, is not blank or rule, and is indented further than
+      # the option it belongs to.
+      for (j = s; j <= n; j++) {
+        i = oi[j]
+        line = lines[i]
+        sel = (line ~ /❯/) ? 1 : 0
+        ind = indentof(line)
+        t = line; sub(/^[[:space:]]*(❯[[:space:]]*)?/, "", t)
+        key = t; sub(/\..*$/, "", key)
+        lab = t; sub(/^[0-9]+\.[[:space:]]+/, "", lab)
+        stop = (j < n) ? oi[j + 1] : NR + 1
+        for (m = i + 1; m < stop; m++) {
+          c = lines[m]
+          if (optnum(c) > 0) break
+          if (c ~ /^[[:space:]]*$/) break
+          if (c ~ /Enter to confirm|Esc to cancel|esc to cancel|Tab to amend/) break
+          cs = c; gsub(/^[[:space:]]+|[[:space:]]+$/, "", cs)
+          if (cs ~ /^[─│╭╮╯╰━┃╌╍┄┅]+$/) break
+          if (indentof(c) <= ind) break
+          lab = lab " " cs
+        }
+        gsub(/[[:space:]]+$/, "", lab)
+        printf "O\x1f%s\x1f%s\x1f%d%c", key, lab, sel, 0
+      }
+    }' <<<"$buf")
+
+  ((${#DIALOG_KEYS[@]})) || return 0
+
+  DIALOG_PRESENT=1
+  DIALOG_KIND="permission"
+
+  # THE FINGERPRINT IS THE VERIFY STEP'S WHOLE POINT.
+  # A caller renders a dialog, a human reads it, and seconds pass; if the dialog
+  # resolved and a DIFFERENT one took its place, answering "2" would pick the
+  # new dialog's second option. "Is a dialog present" cannot catch that — both
+  # are dialogs. Hashing what was actually on screen can.
+  #
+  # The question and the labels, not the selection: the ❯ cursor moves with the
+  # arrow keys and moving it does not make this a different dialog.
+  #
+  # Nor the auto-block countdown. Claude Code's dangerous-rm prompt (a removal
+  # whose target it cannot resolve, `cd x && rm -rf *`; asked even under
+  # bypassPermissions) draws, inside its question,
+  #
+  #   ⚠ Claude Code will automatically block this request in 1:59, to avoid
+  #   holding up an unattended session
+  #
+  # and redraws it every second (measured on 2.1.327, test/screens/rm-countdown*;
+  # the binary has an "about N minutes" form too, for reduced motion). Hashed as
+  # drawn, that fingerprint was out of date a second after it was read, so every
+  # answer to the prompt was refused as dialog_gone until the prompt timed out
+  # and blocked the removal. A user met exactly that on 2026-11-16.
+  # Only the clock is replaced, and only in that sentence, worded exactly so:
+  # if Claude Code rewords it, answers go back to being refused, which is the
+  # safe way for this to fail. The question ccdrive REPORTS keeps the clock as it
+  # was on screen.
+  local fpq="$DIALOG_QUESTION"
+  local countdown_re='^(.*automatically block this request in )([0-9]+:[0-9][0-9]|about [0-9]+ (minute|second)s?)(, .*)$'
+  [[ "$fpq" =~ $countdown_re ]] &&
+    fpq="${BASH_REMATCH[1]}<countdown>${BASH_REMATCH[4]}"
+  local material="$DIALOG_KIND"$'\x1f'"$fpq"
+  local i
+  for i in "${!DIALOG_KEYS[@]}"; do
+    material+=$'\x1f'"${DIALOG_KEYS[$i]}"$'\x1f'"${DIALOG_LABELS[$i]}"
+  done
+  DIALOG_FP="$(printf '%s' "$material" | sha256sum | cut -c1-16)"
+  return 0
+}
+
+# The dialog on a session's Claude panes, first one found. Sets DIALOG_PANE
+# alongside the other DIALOG_* globals and returns 0 when there is one.
+#
+# It reports through a global rather than by printing the pane id, and that is
+# not a style choice: `pane="$(read_dialog ...)"` runs the whole parse in a
+# SUBSHELL, so every DIALOG_* it sets is discarded when the subshell exits and
+# the caller reads a dialog that is always absent. Found exactly that way.
+DIALOG_PANE=""
+read_dialog() {
+  local pane buf
+  DIALOG_PANE=""
+  for pane in "$@"; do
+    buf="$(tmux capture-pane -p -t "$pane" 2>/dev/null)"
+    parse_dialog "$buf"
+    ((DIALOG_PRESENT)) && { DIALOG_PANE="$pane"; return 0; }
+  done
+  return 1
+}
+
+cmd_dialog() {
+  local json=0 uuid="" q="" a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json)       json=1 ;;
+      --session-id) [[ $# -ge 1 ]] || refuse "--session-id needs a value"; uuid="$1"; shift ;;
+      -*)           refuse "usage: ccdrive dialog <session> | ccdrive dialog --session-id <uuid> [--json]" ;;
+      *)            [[ -z "$q" ]] && q="$a" || refuse "ccdrive dialog takes one session" ;;
+    esac
+  done
+  ((json)) && { command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"; }
+
+  if [[ -z "$uuid" ]]; then
+    [[ -n "$q" ]] || refuse "usage: ccdrive dialog <session> | ccdrive dialog --session-id <uuid>"
+    local resolved
+    resolved="$(resolve_session "$q")" || exit $?
+    uuid="$(uuid_of_sid "${resolved##*|}")"
+    [[ -n "$uuid" ]] || no_pane "session '${resolved%%|*}' has no derivable session id"
+  fi
+
+  drive_resolve "$uuid"
+  local pane=""
+  read_dialog "${DRIVE_PANES[@]}" && pane="$DIALOG_PANE"
+
+  if ((json)); then
+    # No dialog is a fact, not an error: exit 0 with present:false. A caller
+    # polls this to decide whether to show a dialog at all, and making "there
+    # isn't one" a non-zero exit would make the ordinary case look broken.
+    local -a pairs=()
+    local i
+    for i in "${!DIALOG_KEYS[@]}"; do pairs+=("${DIALOG_KEYS[$i]}" "${DIALOG_LABELS[$i]}"); done
+    printf '%s\0' "$DRIVE_NAME" "$DRIVE_SID" "$uuid" "$pane" "$DIALOG_KIND" \
+      "$DIALOG_QUESTION" "$DIALOG_SELECTED" "$DIALOG_FP" "$DIALOG_PRESENT" \
+      ${pairs[@]+"${pairs[@]}"} | json_dialog
+    return
+  fi
+
+  if ((! DIALOG_PRESENT)); then printf 'no dialog on %s\n' "$DRIVE_NAME"; return; fi
+  printf '%s — %s\n' "$DRIVE_NAME" "$DIALOG_QUESTION"
+  local i
+  for i in "${!DIALOG_KEYS[@]}"; do
+    printf '  %s %s. %s\n' \
+      "$([[ "${DIALOG_KEYS[$i]}" == "$DIALOG_SELECTED" ]] && printf '❯' || printf ' ')" \
+      "${DIALOG_KEYS[$i]}" "${DIALOG_LABELS[$i]}"
+  done
+  printf '  fingerprint %s\n' "$DIALOG_FP"
+}
+
+# The send log's line for one send (see SEND_LOG): who, how big, how it was cut,
+# every read and clear, and how it ended. Identifiers are filtered to the
+# characters they are made of, so nothing in the line can be anything else.
+send_record() {
+  local uuid="${1//[^A-Za-z0-9-]/}" pane="${2//[^%0-9]/}" chars lines="$4" rc="$5" outcome kind=null
+  chars="$(LC_ALL=C.UTF-8; printf '%s' "${#3}")"
+  case "$rc" in
+    0) outcome=submitted ;;
+    2) outcome=refused_before_typing ;;
+    *) outcome=refused ;;
+  esac
+  [[ -n "$SEND_KIND" ]] && kind="\"${SEND_KIND//[^a-z_]/}\""
+  send_log "{\"ts\":\"$(printf '%(%Y-%m-%dT%H:%M:%S%z)T' -1)\",\"v\":1,\"session_id\":\"$uuid\",\"pane\":\"$pane\",\"size\":\"${CR_SIZE//[^0-9x]/}\",\"was_state\":\"${DRIVE_STATE//[^a-z]/}\",\"chars\":$chars,\"lines\":$(jnum "${lines// /}"),\"tabs\":$(jnum "$NORM_TABS"),\"controls\":$(jnum "$NORM_CONTROLS"),\"settle\":$(jnum "$DRIVE_READBACK_SETTLE"),\"recheck\":$(jnum "$DRIVE_READBACK_RECHECK"),\"outcome\":\"$outcome\",\"kind\":$kind,\"attempts\":$SEND_ATTEMPTS,\"cleared\":$( ((SEND_CLEARED)) && printf true || printf false ),\"pastes\":[$SEND_PASTES],\"reads\":[$SEND_READS]}"
+}
+
+cmd_send() {
+  local json=0 uuid="" msg="" have_msg=0 from_stdin=0 a
+  local -a pos=()
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json)         json=1 ;;
+      --session-id)   [[ $# -ge 1 ]] || refuse "--session-id needs a value"; uuid="$1"; shift ;;
+      --message|-m)   [[ $# -ge 1 ]] || refuse "--message needs a value"; msg="$1"; have_msg=1; shift ;;
+      --stdin)        from_stdin=1 ;;
+      # Everything after -- is message text, so a prompt that begins with a dash
+      # is a prompt and not a flag ccdrive has to guess about.
+      --)             pos+=("$@"); break ;;
+      -*)             refuse "usage: ccdrive send <session> <message> | ccdrive send --session-id <uuid> [--message <text>|--stdin] [--json]" ;;
+      *)              pos+=("$a") ;;
+    esac
+  done
+  # Not only for --json: the composer read-back runs in python3 too, and a send
+  # that cannot read the composer back must not type anything.
+  command -v python3 >/dev/null 2>&1 ||
+    die "send needs python3 (it reads the composer back before submitting)"
+
+  # Positionals: the human form is `ccdrive send <session> <message...>`. With
+  # --session-id the session is already named, so every positional is message.
+  if [[ -z "$uuid" ]]; then
+    ((${#pos[@]})) || refuse "usage: ccdrive send <session> <message> | ccdrive send --session-id <uuid> [--message <text>|--stdin]"
+    local q="${pos[0]}"; pos=("${pos[@]:1}")
+    local resolved
+    resolved="$(resolve_session "$q")" || exit $?
+    uuid="$(uuid_of_sid "${resolved##*|}")"
+    [[ -n "$uuid" ]] ||
+      no_pane "session '${resolved%%|*}' has no derivable session id, so there is no id to drive it by"
+  fi
+  if ((from_stdin)); then
+    ((have_msg)) && refuse "--message and --stdin both give the message; pick one"
+    # $(cat) keeps interior newlines and drops trailing ones, which is what a
+    # prompt wants: the submit is the Enter this verb sends, not a byte in the text.
+    msg="$(cat)"
+  elif ((! have_msg)); then
+    msg="${pos[*]}"
+  elif ((${#pos[@]})); then
+    refuse "--message and a positional message both given; pick one"
+  fi
+  # Fold line endings, turn tabs into spaces, and drop every other control
+  # character, so nothing but printable text and LF is ever handed to the
+  # composer as a keystroke (see normalize_message for why each one would
+  # otherwise corrupt the message). The read-back below compares against this
+  # cleaned form, because this is what is pasted.
+  normalize_message "$msg"; msg="$NORM_MSG"
+  [[ -n "${msg//[[:space:]]/}" ]] || refuse "nothing to send: the message is empty"
+
+  drive_resolve "$uuid"
+
+  # A session sitting on a dialog is NOT a session with an empty composer. The
+  # dialog has the keyboard, and a pasted prompt beginning with a digit would
+  # pick an option nobody chose — "2. Yes, and don't ask again" is two keystrokes
+  # away from a permanent grant. Refusing (exit 2) sends the caller to `answer`,
+  # which is the verb that knows what the options are.
+  [[ "$DRIVE_STATE" == permission ]] &&
+    refuse "session '$DRIVE_NAME' is blocked on a dialog; answer it (ccdrive answer) before sending a prompt"
+
+  local pane="${DRIVE_PANES[0]}" rc=0 lines
+  lines="$(printf '%s\n' "$msg" | wc -l)"
+  pane_paste_submit "$pane" "$msg" || rc=$?
+  send_record "$uuid" "$pane" "$msg" "$lines" "$rc"
+
+  if ((rc == 2)); then
+    [[ "$SEND_KIND" == occupied ]] &&
+      refuse "session '$DRIVE_NAME' already had text in its composer and it could not be emptied; the message was not typed and nothing was submitted"
+    refuse "session '$DRIVE_NAME' shows no composer to type into (a full-screen view, or a screen this ccdrive does not recognise); nothing was typed"
+  fi
+  if ((rc != 0)); then
+    if ((json)); then
+      printf '%s\0' send_garbled "$SEND_KIND" "$DRIVE_NAME" "$DRIVE_SID" "$uuid" "$pane" \
+        "$DRIVE_STATE" "$SEND_ATTEMPTS" "$SEND_CLEARED" 0 |
+        json_obj error:s kind:s name:s tmux_id:s session_id:s pane:s was_state:s attempts:i cleared:b sent:b
+    fi
+    local left="the composer was cleared"
+    ((SEND_CLEARED)) || left="the composer could NOT be confirmed empty and may still hold some of it"
+    garbled "send_garbled ($SEND_KIND): the message did not arrive intact in the composer of '$DRIVE_NAME' after $SEND_ATTEMPTS attempt(s), so it was not submitted; $left. Sending it again is safe."
+  fi
+  ((SEND_ATTEMPTS > 1)) &&
+    printf 'ccdrive: the first paste did not read back intact (%s); the retry did, and was submitted\n' "$SEND_KIND" >&2
+
+  sleep "$DRIVE_SETTLE"
+  local after
+  after="$(claude_panes_state "${DRIVE_PANES[@]}")"
+
+  if ((json)); then
+    # No message text in the payload, deliberately, and none in any output of
+    # this verb. The caller already has what it sent; echoing it back only
+    # creates a second copy of conversation content to leak. The line count is
+    # metadata and is the useful half.
+    printf '%s\0' "$DRIVE_NAME" "$DRIVE_SID" "$uuid" "$pane" "$DRIVE_STATE" "$after" "$lines" 1 |
+      json_obj name:s tmux_id:s session_id:s pane:s was_state:s state:s lines:i sent:b
+    return
+  fi
+  printf 'sent %s line(s) to %s  (%s -> %s)\n' "$lines" "$DRIVE_NAME" "$DRIVE_STATE" "$after"
+}
+
+# Answer a menu that has no numbers: move the cursor, LOOK, then press Enter.
+#
+# There is no digit to send — the screen shows none, and whether the TUI would
+# act on one anyway is not something to find out on a live dialog. So the
+# cursor goes there the way a human's does, one arrow at a time, the exact
+# distance from where the parse saw it. Exact, because the folder-trust menu
+# WRAPS: measured on 2.1.293, Down from its last option lands on its first.
+#
+# Enter is pressed only after a fresh read shows the cursor on the requested
+# option of the SAME dialog. That check is load-bearing rather than tidy: Enter
+# confirms whatever is highlighted, and the trust screen highlights "No, exit"
+# by default, so an arrow that went astray followed by an unconditional Enter
+# ends the session. Anything but a confirmed position leaves Enter unpressed:
+# a different dialog or none is exit 6, a cursor that will not arrive is exit 1.
+# Moving a cursor and stopping there answers nothing — the dialog is unchanged.
+#
+# Reads the cursor position from DIALOG_SELECTED, as parse_dialog left it.
+menu_select() {
+  local pane="$1" want="$2" fp="$3" key n i
+  local cur="$DIALOG_SELECTED"
+  [[ -n "$cur" ]] || die "the menu on '$DRIVE_NAME' shows no cursor; nothing was sent"
+  if ((want > cur)); then key=Down; n=$((want - cur)); else key=Up; n=$((cur - want)); fi
+  for ((i = 0; i < n; i++)); do
+    tmux send-keys -t "$pane" "$key" 2>/dev/null || die "tmux could not send $key to $pane"
+    sleep "$DRIVE_KEY_PAUSE"
+  done
+  for ((i = 0; i < 6; i++)); do
+    parse_dialog "$(tmux capture-pane -p -t "$pane" 2>/dev/null)"
+    ((DIALOG_PRESENT)) ||
+      dialog_gone "the dialog on '$DRIVE_NAME' went away while its cursor was moving; Enter was not pressed"
+    [[ "$DIALOG_FP" == "$fp" ]] ||
+      dialog_gone "the dialog on '$DRIVE_NAME' changed while its cursor was moving (was $fp, now $DIALOG_FP); Enter was not pressed"
+    [[ "$DIALOG_SELECTED" == "$want" ]] && break
+    sleep "$DRIVE_SETTLE"
+  done
+  [[ "$DIALOG_SELECTED" == "$want" ]] ||
+    die "the cursor on '$DRIVE_NAME' is on option ${DIALOG_SELECTED:-?}, not $want, after $n × $key; Enter was not pressed"
+  tmux send-keys -t "$pane" Enter 2>/dev/null || die "tmux could not confirm in $pane"
+}
+
+# ccdrive answer — verify, inject, confirm.
+#
+# The three steps are the requirement, and the middle one is the only one that
+# touches the box:
+#
+#   verify   re-read the pane NOW. There must be a dialog, and if the caller
+#            said which dialog it was answering, it must still be that one.
+#   inject   the option's key, then Enter — or, for a menu with no numbers,
+#            arrows to the option, a second look, then Enter (menu_select).
+#   confirm  re-read again. Say whether the dialog actually went away.
+#
+# Nothing here trusts what the caller saw. A caller renders a dialog, a human
+# reads it, and seconds pass — during which the dialog can resolve from the
+# terminal, from a second browser tab, or by timing out, and be replaced by a
+# different one. "Is a dialog present" cannot tell those apart, because both are
+# dialogs; the fingerprint can, and refusing on it (exit 6) is the difference
+# between answering the question that was asked and answering whatever is on
+# screen now.
+# answer_wait <fingerprint>: re-read the session's panes every DRIVE_SETTLE, six
+# times at most, until the dialog with that fingerprint is gone. Sets
+# ANSWER_RESOLVED (1 or 0) and ANSWER_NOW_FP, the dialog on screen now or "" for
+# none, and leaves the DIALOG_* globals as the last read found them. Globals for
+# the reason read_dialog gives.
+ANSWER_RESOLVED=0; ANSWER_NOW_FP=""
+answer_wait() {
+  local i
+  ANSWER_RESOLVED=0; ANSWER_NOW_FP=""
+  for ((i = 0; i < 6; i++)); do
+    sleep "$DRIVE_SETTLE"
+    if read_dialog "${DRIVE_PANES[@]}"; then
+      ANSWER_NOW_FP="$DIALOG_FP"
+      [[ "$ANSWER_NOW_FP" != "$1" ]] && { ANSWER_RESOLVED=1; return 0; }
+    else
+      ANSWER_NOW_FP=""; ANSWER_RESOLVED=1; return 0
+    fi
+  done
+  return 0
+}
+
+cmd_answer() {
+  local json=0 uuid="" opt="" expect="" text="" have_text=0 from_stdin=0 q="" a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json)       json=1 ;;
+      --session-id) [[ $# -ge 1 ]] || refuse "--session-id needs a value"; uuid="$1"; shift ;;
+      --option|-o)  [[ $# -ge 1 ]] || refuse "--option needs a value"; opt="$1"; shift ;;
+      --expect)     [[ $# -ge 1 ]] || refuse "--expect needs a value"; expect="$1"; shift ;;
+      --text)       [[ $# -ge 1 ]] || refuse "--text needs a value"; text="$1"; have_text=1; shift ;;
+      --stdin)      from_stdin=1 ;;
+      -*)           refuse "usage: ccdrive answer <session> --option <key> | ccdrive answer --session-id <uuid> --option <key> [--expect <fingerprint>] [--text <t>|--stdin] [--json]" ;;
+      *)            [[ -z "$q" ]] && q="$a" || refuse "ccdrive answer takes one session" ;;
+    esac
+  done
+  ((json)) && { command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"; }
+
+  if [[ -z "$uuid" ]]; then
+    [[ -n "$q" ]] || refuse "usage: ccdrive answer <session> --option <key> | ccdrive answer --session-id <uuid> --option <key>"
+    local resolved
+    resolved="$(resolve_session "$q")" || exit $?
+    uuid="$(uuid_of_sid "${resolved##*|}")"
+    [[ -n "$uuid" ]] || no_pane "session '${resolved%%|*}' has no derivable session id"
+  fi
+  if ((from_stdin)); then
+    ((have_text)) && refuse "--text and --stdin both give the free text; pick one"
+    text="$(cat)"; have_text=1
+  fi
+  [[ -n "$opt" || "$have_text" == 1 ]] ||
+    refuse "answering needs --option <key> (from ccdrive dialog) or free text"
+  [[ -z "$opt" || "$opt" =~ ^[0-9]+$ ]] ||
+    refuse "--option takes an answer key from ccdrive dialog, such as 1 or 2, not '$opt'"
+
+  drive_resolve "$uuid"
+
+  # --- verify ---------------------------------------------------------------
+  local pane
+  read_dialog "${DRIVE_PANES[@]}" ||
+    dialog_gone "session '$DRIVE_NAME' has no dialog on screen; nothing was sent"
+  pane="$DIALOG_PANE"
+  if [[ -n "$expect" && "$expect" != "$DIALOG_FP" ]]; then
+    dialog_gone "the dialog on '$DRIVE_NAME' is not the one being answered (expected $expect, found $DIALOG_FP); nothing was sent"
+  fi
+  # An option the dialog does not offer is the caller's mistake, not a race, and
+  # it gets the refusal code rather than dialog_gone: the dialog is right there.
+  if [[ -n "$opt" ]]; then
+    local k found=0
+    for k in "${DIALOG_KEYS[@]}"; do [[ "$k" == "$opt" ]] && { found=1; break; }; done
+    ((found)) || refuse "this dialog has no option '$opt' (it offers: ${DIALOG_KEYS[*]}); nothing was sent"
+  fi
+  # A menu has no text field. Free text pasted into one would arrive as
+  # keystrokes the menu does not take, and the Enter that submits it would
+  # confirm whatever is highlighted — on the trust screen, "No, exit".
+  if [[ "$DIALOG_STYLE" == cursor ]] && ((have_text)); then
+    refuse "the dialog on '$DRIVE_NAME' is a menu with no text field, and the Enter that submits text would pick its highlighted option; answer it with --option alone (nothing was sent)"
+  fi
+
+  local was_fp="$DIALOG_FP" was_q="$DIALOG_QUESTION" was_sel="$DIALOG_SELECTED"
+
+  # --- inject ---------------------------------------------------------------
+  # Free text first when both are given: a dialog that takes a written answer
+  # wants the words before the key that submits them. It goes in through the
+  # same primitive as a send and carries the same hazard, so it is normalised
+  # the same way — no tab, CR or other control byte reaches the pane raw.
+  if ((have_text)); then normalize_message "$text"; text="$NORM_MSG"; fi
+  if ((have_text)) && [[ -n "${text//[[:space:]]/}" ]]; then
+    pane_paste_submit "$pane" "$text"
+  fi
+  if [[ -n "$opt" && "$DIALOG_STYLE" == cursor ]]; then
+    menu_select "$pane" "$opt" "$was_fp"
+  elif [[ -n "$opt" ]]; then
+    # THE DIGIT ALONE. Every numbered dialog Claude Code 2.1.310 draws acts on
+    # the digit with no Enter, measured on a private server: a Write permission
+    # (the file was written), a one-question AskUserQuestion, each question tab
+    # of a two-question one, and its Submit and Cancel. Until 2026-10-26 the
+    # digit was followed by an Enter, "harmless at an empty composer", which it
+    # was after a permission or a single question. After a question tab it is
+    # not: the digit has already drawn the next tab, cursor on 1, and the Enter
+    # answered that question with its first option. One press answered two
+    # questions in real sessions on 10-16 and 10-26, and two answered
+    # four on 10-23, and nobody chose the second answer or the fourth.
+    #
+    # The Enter is pressed below only on evidence that it is needed, never as
+    # insurance: a key that confirms whatever is highlighted must not land on a
+    # screen nobody has looked at.
+    tmux send-keys -t "$pane" -l -- "$opt" 2>/dev/null || die "tmux could not send '$opt' to $pane"
+  fi
+
+  # --- confirm --------------------------------------------------------------
+  # Resolved means THIS dialog is gone, not that no dialog is present: answering
+  # one permission request frequently produces the next one, and calling that
+  # "not resolved" would be wrong in the most ordinary case there is.
+  answer_wait "$was_fp"
+
+  # A dialog that took the digit as a cursor move and waits for Enter: no
+  # version measured draws one, so this is for the one that does. The evidence
+  # has to be all three: the same dialog is still up, its cursor is now on the
+  # option asked for, and it was NOT there before the digit. The last clause is
+  # what keeps this from answering a successor: a dialog identical to the one
+  # just answered by digit (the same command asked about twice) has the same
+  # fingerprint and its cursor on 1, where the first one's cursor was too.
+  if ((!ANSWER_RESOLVED)) && [[ -n "$opt" && "$DIALOG_STYLE" == numbered &&
+        "$ANSWER_NOW_FP" == "$was_fp" && "$DIALOG_SELECTED" == "$opt" && "$was_sel" != "$opt" ]]; then
+    tmux send-keys -t "$pane" Enter 2>/dev/null || die "tmux could not confirm in $pane"
+    answer_wait "$was_fp"
+  fi
+  local resolved_ok="$ANSWER_RESOLVED" now_fp="$ANSWER_NOW_FP"
+
+  local after
+  after="$(claude_panes_state "${DRIVE_PANES[@]}")"
+
+  if ((json)); then
+    printf '%s\0' "$DRIVE_NAME" "$DRIVE_SID" "$uuid" "$pane" "$opt" "$was_fp" \
+      "$now_fp" "$resolved_ok" "$after" |
+      json_obj name:s tmux_id:s session_id:s pane:s option:s answered_fingerprint:s \
+        dialog_now:s resolved:b state:s
+    return
+  fi
+  if ((resolved_ok)); then printf 'answered %s on %s%s\n' "${opt:-<text>}" "$DRIVE_NAME" \
+      "$([[ -n "$now_fp" ]] && printf ' (another dialog is up)')"
+  else printf 'sent %s to %s but the dialog is still on screen\n' "${opt:-<text>}" "$DRIVE_NAME"
+  fi
+  [[ -n "$was_q" ]] && printf '  was: %s\n' "$was_q"
+}
+
+cmd_interrupt() {
+  local json=0 uuid="" q="" a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --json)       json=1 ;;
+      --session-id) [[ $# -ge 1 ]] || refuse "--session-id needs a value"; uuid="$1"; shift ;;
+      -*)           refuse "usage: ccdrive interrupt <session> | ccdrive interrupt --session-id <uuid> [--json]" ;;
+      *)            [[ -z "$q" ]] && q="$a" || refuse "ccdrive interrupt takes one session" ;;
+    esac
+  done
+  ((json)) && { command -v python3 >/dev/null 2>&1 || die "--json needs python3 (serialization)"; }
+
+  if [[ -z "$uuid" ]]; then
+    [[ -n "$q" ]] || refuse "usage: ccdrive interrupt <session> | ccdrive interrupt --session-id <uuid>"
+    local resolved
+    resolved="$(resolve_session "$q")" || exit $?
+    uuid="$(uuid_of_sid "${resolved##*|}")"
+    [[ -n "$uuid" ]] ||
+      no_pane "session '${resolved%%|*}' has no derivable session id, so there is no id to drive it by"
+  fi
+
+  drive_resolve "$uuid"
+
+  # Escape alone. cmd_stop follows it with two C-c because it is about to exit
+  # the session anyway; here C-c would kill the Claude the caller is asking to
+  # merely stop talking. Escape is the gesture a human uses and the one this verb
+  # promises.
+  local pane="${DRIVE_PANES[0]}"
+  tmux send-keys -t "$pane" Escape 2>/dev/null || die "tmux could not send Escape to $pane"
+
+  # Poll rather than sleep-and-look-once: a turn takes a moment to unwind, and
+  # reporting "still busy" because the screen had not repainted yet would make
+  # the caller retry an interrupt that already worked.
+  #
+  # The deadline is derived from BUSY_ACTIVITY_S rather than being a fixed
+  # number of ticks, and that is a correctness requirement, not tidiness.
+  # Landing an Escape makes the TUI repaint — it writes "[Request interrupted by
+  # user]" — so the window is freshly active precisely because the interrupt
+  # worked. A poll shorter than the activity window would observe the busy it
+  # had just caused and report the interrupt as having failed, every time.
+  local after="$DRIVE_STATE" deadline
+  deadline=$(( $(date +%s) + BUSY_ACTIVITY_S + 3 ))
+  while :; do
+    sleep "$DRIVE_SETTLE"
+    after="$(claude_panes_state "${DRIVE_PANES[@]}")"
+    [[ "$after" != busy ]] && break
+    (( $(date +%s) >= deadline )) && break
+  done
+  local stopped=0
+  [[ "$DRIVE_STATE" == busy && "$after" != busy ]] && stopped=1
+
+  if ((json)); then
+    # interrupted is "a turn was running and is not now" — not "Escape was sent",
+    # which is always true on a zero exit. Escaping an idle session is a no-op
+    # and says so rather than claiming a stop that never happened.
+    printf '%s\0' "$DRIVE_NAME" "$DRIVE_SID" "$uuid" "$pane" "$DRIVE_STATE" "$after" "$stopped" |
+      json_obj name:s tmux_id:s session_id:s pane:s was_state:s state:s interrupted:b
+    return
+  fi
+  if ((stopped)); then printf 'interrupted %s  (busy -> %s)\n' "$DRIVE_NAME" "$after"
+  else printf 'sent Escape to %s  (%s -> %s)\n' "$DRIVE_NAME" "$DRIVE_STATE" "$after"
+  fi
+}
+
+cmd_attach() {
+  [[ $# -ge 1 ]] || refuse "usage: ccdrive attach <session>"
+  local resolved sid
+  resolved="$(resolve_session "$1")" || exit $?
+  sid="${resolved##*|}"
+  if [[ -n "${TMUX:-}" ]]; then exec tmux switch-client -t "$sid"
+  else exec tmux attach -t "$sid"
+  fi
+}
+
+# --------------------------------------------------------- session registry
+#
+# tmux cannot see the whole picture: Claude Code also runs *detached* sessions
+# under a background daemon (`claude daemon`), recorded as kind="bg". They have
+# no pane, no window, no tmux session. Claude's own registry sees them, which is
+# how the driving verbs tell a live session with no pane (exit 5) from no
+# session at all (exit 4).
+#
+# SOURCE OF TRUTH — ~/.claude/sessions/<pid>.json, one file per live session:
+#   {pid, sessionId, cwd, kind:"interactive"|"bg", name, status, procStart, jobId}
+#
+# Do NOT take the session id from the process cmdline or from the daemon's
+# roster.json. Both record the id the session was *launched* with; after
+# `--fork-session` or a `/clear` the live id changes and neither is updated.
+# Observed: one process carried an id (call it A) on its cmdline and in
+# roster.json while actually writing to another (B). Reading the cmdline made a
+# 9h-idle session that had shipped a release overnight look 7 days derelict.
+# Only <pid>.json tracks the current id; A was the *jobId*.
+
+# Field 22 of /proc/<pid>/stat — start time in clock ticks. The registry stores
+# it so a recycled pid cannot be mistaken for the session that used to own it.
+proc_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+
+# pid -> the session id that pid is writing to RIGHT NOW. Read once per run.
+#
+# This is also what `list --json` joins against, and the reason it does not just
+# report @cc_session_id: that option records the id the session was LAUNCHED
+# with, exactly like the cmdline and roster.json do, and a `/clear` or a
+# `--fork-session` moves the live id without updating it. Measured:
+# 6 of 16 live sessions had drifted, one of them writing to a transcript that
+# was 7 days newer than the one its @cc_session_id names. Only <pid>.json
+# tracks the current id.
+#
+# READ-ONLY: Claude owns these files. Never write, move or unlink one.
+declare -A REG_SESSION_ID=()
+# Loaded at most once per run. uuid_of_sid calls this per session and a
+# resolve_uuid over 30 sessions would otherwise be 30 python startups reading the
+# same directory. The guard is a flag rather than a test on the map's size: an
+# empty registry is a legitimate answer, and re-reading it 30 times to rediscover
+# that is the same bug in a costume.
+REG_LOADED=0
+load_session_registry() {
+  local pid sid pstart
+  ((REG_LOADED)) && return 0
+  REG_LOADED=1
+  [[ -d "$SESSION_REG" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  # \x1f, not tab (docs/field-notes.md): procStart is routinely absent, and
+  # a tab-separated line with a trailing empty field is a line bash reads as two
+  # fields, not three.
+  while IFS=$'\x1f' read -r pid sid pstart; do
+    [[ -n "$pid" && -n "$sid" ]] || continue
+    # An entry can outlive its process; a pid can be recycled. Both read as a
+    # live session unless procStart is checked against /proc.
+    [[ -n "$pstart" && "$(proc_start "$pid")" != "$pstart" ]] && continue
+    REG_SESSION_ID[$pid]="$sid"
+  done < <(python3 -c '
+import json, glob, os, sys
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.json"))):
+    try:
+        with open(f) as fh: d = json.load(fh)
+    except Exception:
+        continue
+    sid = d.get("sessionId")
+    if not sid: continue
+    print("%s\x1f%s\x1f%s" % (os.path.basename(f)[:-5], sid, d.get("procStart") or ""))
+' "$SESSION_REG" 2>/dev/null)
+  return 0
+}
+
+usage() {
+  cat <<'EOF'
+ccdrive — drive Claude Code sessions in tmux
+
+  ccdrive start <dir> [model] [--bypass|--plan] [--json] [-- <claude args>]
+  ccdrive list [--json]
+  ccdrive stop <session> | ccdrive stop --session-id <uuid> [--confirm-name <name>] [--json]
+  ccdrive send <session> <message> | ccdrive send --session-id <uuid> [--message <text>|--stdin] [--json]
+  ccdrive interrupt <session> | ccdrive interrupt --session-id <uuid> [--json]
+  ccdrive dialog <session> | ccdrive dialog --session-id <uuid> [--json]
+  ccdrive answer <session> --option <key> [--expect <fp>] [--text <t>|--stdin] [--json]
+  ccdrive answer --session-id <uuid> --option <key> [--expect <fp>] [--text <t>|--stdin] [--json]
+  ccdrive attach <session>
+
+start takes a path to an existing directory. The path is canonicalised and the
+project name is its basename. Sessions resolve by exact, then prefix match.
+Default model: opus. No permission mode is passed by default, so Claude Code's
+own default applies; --bypass passes bypassPermissions and --plan passes plan.
+
+send delivers a whole message — multi-line included — as one composer entry,
+pasted in pieces and read back before it is submitted. It is not a keystroke
+channel: there is no per-character mode and no way to send a partial line. A
+session sitting on a dialog is refused, because the dialog holds the keyboard
+and a prompt starting with a digit would answer it; use `ccdrive answer` there.
+
+interrupt sends Escape to the session's Claude pane, the same gesture a human
+uses, and reports whether a running turn actually stopped. It never sends C-c —
+that is `stop`'s business, and it ends the session.
+
+dialog reads the pending dialog off the pane — its question, its options AS
+PRESENTED, and a fingerprint of the two. It changes nothing. No dialog is exit 0
+with present:false, because "there isn't one" is the ordinary answer.
+
+answer verifies, injects, then confirms: it re-reads the pane, refuses (exit 6)
+if there is no dialog or if --expect names a different one, sends the option
+key, and reports whether that dialog actually went away. Enter follows the key
+only when a second look shows the key moved the cursor without answering. A
+menu drawn without numbers (the folder-trust screen) is answered with arrow keys
+instead, and Enter is pressed only after a second look shows the cursor on the
+option. Pass the fingerprint from `ccdrive dialog` as --expect — without it, a
+dialog that resolved and was replaced between reading and answering is answered
+by accident.
+
+--session-id addresses a session by its Claude session UUID (the id `list --json`
+reports) rather than by a tmux name, which renames and drifts.
+--confirm-name refuses unless the id resolves to the name given, at that moment:
+a rename between reading a listing and acting on it stops nothing.
+
+--json replaces the table with JSON on stdout and nothing else: no footer, no
+advisory. An array for list; one object for every other verb but attach, which
+takes no --json. Durations are integer seconds, and an unknown value is null
+rather than "-" or "?". Needs python3.
+
+Exit codes — the only error channel --json has:
+
+  0  success
+  1  operational failure (no tmux, no python3, a tmux command failed)
+  2  refusal: the input was validated and rejected
+  3  --confirm-name did not match the session the id resolves to
+  4  no live session carries that --session-id
+  5  that session is live but has no drivable pane (send, interrupt, dialog, answer)
+  6  the dialog being answered is not on screen any more (answer)
+  7  the message did not arrive intact in the composer and was not submitted
+     (send; the one code with a JSON body)
+
+5 is not 4: a daemon session has no pane, a transcript being written to, and an
+entry in Claude's session registry. "No such session" would be a lie about a
+session someone is watching.
+
+The message is always on stderr, in ccdrive's own words, whatever the code.
+EOF
+}
+
+command -v tmux >/dev/null 2>&1 || die "tmux not found"
+
+case "${1:-}" in
+  start)              shift; cmd_start "$@" ;;
+  list|ls|status)     shift; cmd_list "$@" ;;
+  stop|kill)          shift; cmd_stop "$@" ;;
+  send)               shift; cmd_send "$@" ;;
+  interrupt|esc)      shift; cmd_interrupt "$@" ;;
+  dialog)             shift; cmd_dialog "$@" ;;
+  answer)             shift; cmd_answer "$@" ;;
+  attach|a)           shift; cmd_attach "$@" ;;
+  ''|-h|--help)       usage ;;
+  *)                  refuse "unknown command '$1' (try: ccdrive --help)" ;;
+esac

@@ -1,0 +1,23 @@
+
+
+❯ Call the AskUserQuestion tool exactly once, with exactly two questions and nothing else. Question
+  1: header "Colour", question "Which colour should the banner use?", options "Red", "Green", "Blue"
+  (each with a short description). Question 2: header "Size", question "How large should the banner
+  be?", options "Small", "Large" (each with a short description). Do not do anything else before or
+  after.
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Colour  ☐ Size  ✔ Submit  →
+
+How large should the banner be?
+
+❯ 1. Small
+     A compact banner that takes up little space.
+  2. Large
+     A prominent banner that spans more of the layout.
+  3. Type something.
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel
+
+

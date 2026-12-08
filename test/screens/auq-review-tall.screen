@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.310
+▝▜██████▀  Haiku 5.5 · Claude Max
+ ▝▝   ▝▝   ~/prj/zz-probe
+
+▎ Message from the operator's Organization:
+▎ REDACTED ORGANIZATION NOTICE
+
+❯ Call the AskUserQuestion tool exactly once, with exactly two questions and nothing else. Question
+  1: header "Colour", question "Which colour should the banner use?", options "Red", "Green", "Blue"
+  (each with a short description). Question 2: header "Size", question "How large should the banner
+  be?", options "Small", "Large" (each with a short description). Do not do anything else before or
+  after.
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Colour  ☒ Size  ✔ Submit  →
+
+Review your answers
+
+ ● Which colour should the banner use?
+   → Blue
+ ● How large should the banner be?
+   → Large
+
+Ready to submit your answers?
+
+❯ 1. Submit answers
+  2. Cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

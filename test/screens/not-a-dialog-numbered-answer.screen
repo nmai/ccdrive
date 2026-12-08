@@ -1,0 +1,13 @@
+● Here are the three options I'd consider:
+
+  1. Rewrite the poller to use inotify
+  2. Keep polling but raise the floor to 30s
+  3. Do nothing, and revisit after Phase 6
+
+  Do you want to proceed with one of these?
+
+✻ Brewed for 4s · done 4:41 AM
+────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────
+  Haiku 4.5 · ██░░░░░░░░ 26% (52k/200k)                                    /rc

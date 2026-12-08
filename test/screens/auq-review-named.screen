@@ -1,0 +1,23 @@
+
+✻ Cogitated for 3s · done 10:21 AM
+
+❯ Call the AskUserQuestion tool exactly once, with exactly two questions and nothing else. Question
+  1: header "Font", question "Which font should the heading use?", options "Serif", "Sans" (each
+  with a short description). Question 2: header "Weight", question "How heavy should it be?",
+  options "Regular", "Bold" (each with a short description). Do nothing else.
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Font  ☒ Weight  ✔ Submit  →
+
+Review your answers
+
+ ● Which font should the heading use?
+   → Sans
+ ● How heavy should it be?
+   → Regular
+
+Ready to submit your answers?
+
+❯ 1. Submit answers
+  2. Cancel
+─────────────────────────────────────────────────────────────────────────── probe-094847-haiku-5d2e ─
